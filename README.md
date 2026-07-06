@@ -106,11 +106,6 @@ python inference.py --config configs/bevocc_efficientb4.py --checkpoint checkpoi
 - **Multi-Sweep GT**: 10-sweep LiDAR aggregation for denser supervision signal
 - **Height-Aware Pooling**: Learned height bins separate ground, vehicle, and tall obstacle features
 
-## Team
-
-Team Name: Immobile Creatives
-Team Members: Jahnavi Sri Sai Akveti, Nakshatra Vinoth, Harshitha Dussa, Jonath Jimmi
-
 ## License
 
 MIT
