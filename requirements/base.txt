@@ -1,0 +1,6 @@
+# Install the matching torch/torchvision wheels first as documented in README.
+torch==2.5.1
+torchvision==0.20.1
+efficientnet-pytorch==0.7.1
+numpy==1.26.4
+Pillow==10.4.0

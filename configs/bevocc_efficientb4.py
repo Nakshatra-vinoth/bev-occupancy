@@ -8,7 +8,10 @@ config = dict(
     # ── Model ──────────────────────────────────────────────
     model=dict(
         backbone="efficientnet-b4",
-        # Image feature dimensions (EfficientNet-B4 outputs 160 channels at stride 8)
+        # Disabled by default so construction and tests work offline. Enable
+        # explicitly to download/use ImageNet weights.
+        backbone_pretrained=False,
+        # FPN output dimensions (stride 16 for the current endpoint selection).
         image_feat_dim=160,
         # Depth prediction
         depth_channels=112,          # Number of depth bins
@@ -22,7 +25,9 @@ config = dict(
         # BEV encoder
         bev_encoder_channels=[64, 128, 256],
         # Temporal fusion
-        use_temporal=True,
+        # Temporal code is retained but disabled until Phase 1 geometry and
+        # sequence-state tests are complete.
+        use_temporal=False,
         temporal_hidden_dim=64,
         # Occupancy head
         occupancy_classes=1,         # binary: occupied vs free
@@ -42,8 +47,6 @@ config = dict(
         # Image preprocessing
         input_size=(256, 704),       # H, W after resize
         # Augmentation
-        use_color_jitter=True,
-        use_grid_mask=True,          # GridMask augmentation on BEV
         # Ground truth
         gt_dir="data/nuscenes/bev_gt",
         num_sweeps=10,               # LiDAR sweeps for GT generation
@@ -81,6 +84,5 @@ config = dict(
     evaluation=dict(
         iou_threshold=0.5,
         distance_bins=[0, 10, 20, 30, 40, 50],  # meters
-        use_tta=False,               # test-time augmentation
     ),
 )

@@ -36,7 +36,7 @@ class BEVOcc(nn.Module):
         # 1. Image backbone
         self.backbone = EfficientNetBackbone(
             out_channels=self.feat_dim,
-            pretrained=True,
+            pretrained=model_cfg.get("backbone_pretrained", False),
         )
 
         # 2. Depth + Context prediction

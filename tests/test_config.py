@@ -1,0 +1,38 @@
+import copy
+import unittest
+from pathlib import Path
+
+from bevocc.config import ConfigError, bev_grid_shape, load_config, validate_config
+
+
+class ConfigTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = Path(__file__).resolve().parents[1] / "configs" / "bevocc_efficientb4.py"
+        cls.config = load_config(path)
+
+    def test_main_config_is_valid(self):
+        self.assertEqual(bev_grid_shape(self.config), (200, 200))
+        self.assertFalse(self.config["model"]["backbone_pretrained"])
+
+    def test_missing_key_has_actionable_error(self):
+        broken = copy.deepcopy(self.config)
+        del broken["model"]["depth_channels"]
+        with self.assertRaisesRegex(ConfigError, "config.model.depth_channels"):
+            validate_config(broken)
+
+    def test_invalid_bound_is_rejected(self):
+        broken = copy.deepcopy(self.config)
+        broken["model"]["bev_x_bound"] = [-50.0, 50.0, 0.3]
+        with self.assertRaisesRegex(ConfigError, "exactly divisible"):
+            validate_config(broken)
+
+    def test_unverified_temporal_mode_is_rejected(self):
+        broken = copy.deepcopy(self.config)
+        broken["model"]["use_temporal"] = True
+        with self.assertRaisesRegex(ConfigError, "disabled during Phase 0"):
+            validate_config(broken)
+
+
+if __name__ == "__main__":
+    unittest.main()

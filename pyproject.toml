@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools==75.3.0", "wheel==0.44.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bev-occupancy"
+version = "0.1.0"
+description = "Camera-based bird's-eye-view occupancy research framework"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+  "torch==2.5.1",
+  "torchvision==0.20.1",
+  "efficientnet-pytorch==0.7.1",
+  "numpy==1.26.4",
+  "Pillow==10.4.0",
+]
+
+[project.optional-dependencies]
+nuscenes = ["nuscenes-devkit==1.2.0", "pyquaternion==0.9.9", "tqdm==4.67.1"]
+visualization = ["matplotlib==3.9.2"]
+training = ["tensorboard==2.18.0"]
+
+[tool.setuptools.packages.find]
+include = ["bevocc*", "configs*"]

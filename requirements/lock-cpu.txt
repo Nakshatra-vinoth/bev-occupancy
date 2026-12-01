@@ -1,0 +1,17 @@
+# Fully resolved Phase 0 CPU environment used on Ubuntu 24.04 / Python 3.12.
+# Install the project itself afterwards with: python -m pip install --no-deps -e .
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+Jinja2==3.1.6
+MarkupSafe==3.0.3
+efficientnet_pytorch==0.7.1
+filelock==4.2.4
+fsspec==2026.9.0
+mpmath==1.3.0
+networkx==3.7
+numpy==1.26.4
+pillow==10.4.0
+sympy==1.13.1
+torch==2.5.1+cpu
+torchvision==0.20.1+cpu
+typing_extensions==4.16.0

@@ -1,7 +1,7 @@
 # models/backbone.py
 """
 Image backbone: EfficientNet-B4 with multi-scale feature extraction.
-Extracts features at stride 8 and stride 16 for the BEV transform.
+Fuses stride-16 and stride-32 endpoints into a stride-16 feature map.
 """
 
 import torch
@@ -13,14 +13,12 @@ class EfficientNetBackbone(nn.Module):
     """
     EfficientNet-B4 backbone for multi-camera feature extraction.
     
-    Extracts features at two scales:
-    - stride 8:  160 channels (for fine-grained depth prediction)
-    - stride 16: 272 channels (for context)
+    Extracts EfficientNet-B4 features at stride 16 and stride 32.
     
-    Features are fused into a single output at stride 8.
+    Features are fused into a single output at stride 16.
     """
 
-    def __init__(self, out_channels=160, pretrained=True):
+    def __init__(self, out_channels=160, pretrained=False):
         super().__init__()
         self.out_channels = out_channels
 
@@ -57,13 +55,13 @@ class EfficientNetBackbone(nn.Module):
         Args:
             x: (B*N, 3, H, W) where N = number of cameras
         Returns:
-            features: (B*N, out_channels, H/8, W/8)
+            features: (B*N, out_channels, approximately H/16, W/16)
         """
         # Extract features using EfficientNet's internal method
         endpoints = self._extract_endpoints(x)
 
         # FPN-style fusion
-        p_s16 = self.lateral_s16(endpoints["stride_32"])  # Actually stride 16 in our naming
+        p_s16 = self.lateral_s16(endpoints["stride_32"])
         p_s8 = self.lateral_s8(endpoints["stride_16"])
 
         # Top-down fusion

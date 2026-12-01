@@ -14,11 +14,16 @@ Usage:
 import argparse
 import os
 import numpy as np
-from tqdm import tqdm
-from pyquaternion import Quaternion
-
-from nuscenes.nuscenes import NuScenes
-from nuscenes.utils.data_classes import LidarPointCloud
+try:
+    from tqdm import tqdm
+    from pyquaternion import Quaternion
+    from nuscenes.nuscenes import NuScenes
+    from nuscenes.utils.data_classes import LidarPointCloud
+except ImportError as exc:
+    tqdm = Quaternion = NuScenes = LidarPointCloud = None
+    _NUSCENES_IMPORT_ERROR = exc
+else:
+    _NUSCENES_IMPORT_ERROR = None
 
 
 def get_transform(translation, rotation):
@@ -147,6 +152,11 @@ def create_occupancy_grid(points, x_bound=(-50.0, 50.0, 0.5),
 
 
 def main():
+    if NuScenes is None:
+        raise RuntimeError(
+            "Ground-truth generation requires nuScenes dependencies. Install them with "
+            "'python -m pip install -r requirements/nuscenes.txt'."
+        ) from _NUSCENES_IMPORT_ERROR
     parser = argparse.ArgumentParser(description="Generate BEV GT from LiDAR")
     parser.add_argument("--dataroot", type=str, default="data/nuscenes")
     parser.add_argument("--version", type=str, default="v1.0-mini")
@@ -155,6 +165,9 @@ def main():
     parser.add_argument("--x-bound", nargs=3, type=float, default=[-50.0, 50.0, 0.5])
     parser.add_argument("--y-bound", nargs=3, type=float, default=[-50.0, 50.0, 0.5])
     args = parser.parse_args()
+
+    from bevocc.data import validate_nuscenes_layout
+    validate_nuscenes_layout(args.dataroot, args.version, require_sweeps=True)
 
     if args.output_dir is None:
         args.output_dir = os.path.join(args.dataroot, "bev_gt")

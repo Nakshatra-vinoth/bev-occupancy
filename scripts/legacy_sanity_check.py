@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-# scripts/sanity_check.py
+# scripts/legacy_sanity_check.py
 """
+Legacy diagnostic retained for provenance. It is not part of the Phase 0 test
+suite and may require substantial CPU memory. Use scripts/smoke_test.py and
+the tests/ suite for supported offline verification.
+
 Sanity check: Verify the model builds, runs forward/backward,
 and produces correct output shapes — using synthetic data (no nuScenes needed).
 
 Run this FIRST to confirm everything works before training.
 
 Usage:
-    python scripts/sanity_check.py
+    python scripts/legacy_sanity_check.py
 """
 
 import sys
@@ -25,7 +29,7 @@ def test_backbone():
     print("TEST 1: Backbone + DepthNet")
     print("=" * 60)
 
-    from models.backbone import EfficientNetBackbone, DepthNet
+    from bevocc.models.backbone import EfficientNetBackbone, DepthNet
 
     backbone = EfficientNetBackbone(out_channels=160, pretrained=False)
     depth_net = DepthNet(in_channels=160, depth_channels=112)
@@ -55,7 +59,7 @@ def test_lift_splat():
     print("TEST 2: Lift-Splat BEV Transform")
     print("=" * 60)
 
-    from models.bev_transform import LiftSplat
+    from bevocc.models.bev_transform import LiftSplat
 
     B, N, C, D = 2, 6, 64, 112  # Use smaller C for speed
     fH, fW = 32, 88
@@ -106,7 +110,7 @@ def test_temporal_fusion():
     print("TEST 3: Temporal Fusion")
     print("=" * 60)
 
-    from models.temporal_fusion import TemporalFusion
+    from bevocc.models.temporal_fusion import TemporalFusion
 
     B, C = 2, 64
     H, W = 200, 200
@@ -140,7 +144,7 @@ def test_bev_encoder():
     print("TEST 4: BEV Encoder + Occupancy Head")
     print("=" * 60)
 
-    from models.bev_encoder import BEVEncoder, OccupancyHead
+    from bevocc.models.bev_encoder import BEVEncoder, OccupancyHead
 
     B, C = 2, 64
     H, W = 200, 200
@@ -170,7 +174,7 @@ def test_losses():
     print("TEST 5: Loss Functions")
     print("=" * 60)
 
-    from utils.losses import MultiScaleLoss
+    from bevocc.losses import MultiScaleLoss
 
     B = 2
     H, W = 200, 200
@@ -216,7 +220,7 @@ def test_metrics():
     print("TEST 6: Evaluation Metrics")
     print("=" * 60)
 
-    from utils.metrics import OccupancyMetrics
+    from bevocc.metrics import OccupancyMetrics
 
     metrics = OccupancyMetrics()
 
@@ -260,7 +264,7 @@ def test_full_model():
     spec.loader.exec_module(cfg_module)
     cfg = cfg_module.config
 
-    from models.bevocc import BEVOcc
+    from bevocc.models.bevocc import BEVOcc
 
     # Use non-pretrained for speed
     # Override config to use smaller settings for test
@@ -306,7 +310,7 @@ def test_full_model():
 
     # Backward
     target = torch.zeros(B, 1, 200, 200)
-    from utils.losses import MultiScaleLoss
+    from bevocc.losses import MultiScaleLoss
     criterion = MultiScaleLoss()
     loss, _ = criterion(output["predictions"], target)
     loss.backward()

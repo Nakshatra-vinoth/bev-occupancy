@@ -18,27 +18,22 @@ Usage:
 """
 
 import argparse
-import importlib.util
+import logging
 import os
 import time
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
-from torch.cuda.amp import GradScaler, autocast
-from torch.utils.tensorboard import SummaryWriter
 
-from models.bevocc import BEVOcc
-from utils.losses import MultiScaleLoss
-from utils.metrics import OccupancyMetrics
+from bevocc.config import bev_grid_shape, load_config
+from bevocc.data import validate_nuscenes_layout
+from bevocc.logging_utils import configure_logging
+from bevocc.models import BEVOcc
+from bevocc.losses import MultiScaleLoss
+from bevocc.metrics import OccupancyMetrics
 
-
-def load_config(config_path):
-    """Load config from Python file."""
-    spec = importlib.util.spec_from_file_location("config", config_path)
-    cfg_module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cfg_module)
-    return cfg_module.config
+LOGGER = logging.getLogger("bevocc.train")
 
 
 def build_optimizer(model, cfg):
@@ -88,8 +83,6 @@ def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
     accum_steps = cfg["accumulation_steps"]
     total_loss = 0.0
     num_batches = 0
-    prev_hidden = None
-
     optimizer.zero_grad()
 
     for batch_idx, batch in enumerate(dataloader):
@@ -108,7 +101,8 @@ def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
         }
 
         # Forward pass with mixed precision
-        with autocast(enabled=cfg.get("use_amp", True)):
+        amp_enabled = cfg.get("use_amp", True) and device.type == "cuda"
+        with torch.amp.autocast("cuda", enabled=amp_enabled):
             output = model(model_input, prev_hidden=None)  # No temporal in training for simplicity
             
             # Target shape: (B, 1, H, W)
@@ -141,14 +135,31 @@ def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
         if batch_idx % 50 == 0:
             global_step = epoch * len(dataloader) + batch_idx
             lr = optimizer.param_groups[1]["lr"]
-            print(f"  Epoch {epoch} [{batch_idx}/{len(dataloader)}] "
-                  f"Loss: {loss_dict['total_loss']:.4f} LR: {lr:.6f}")
+            LOGGER.info(
+                "Epoch %d [%d/%d] loss=%.4f lr=%.6g",
+                epoch, batch_idx, len(dataloader), loss_dict["total_loss"], lr,
+            )
 
             if writer:
                 writer.add_scalar("train/loss", loss_dict["total_loss"], global_step)
                 writer.add_scalar("train/lr", lr, global_step)
                 for k, v in loss_dict.items():
                     writer.add_scalar(f"train/{k}", v, global_step)
+
+    # Do not discard the final partial accumulation window.
+    if num_batches and num_batches % accum_steps:
+        remainder = num_batches % accum_steps
+        scaler.unscale_(optimizer)
+        correction = accum_steps / remainder
+        for parameter in model.parameters():
+            if parameter.grad is not None:
+                parameter.grad.mul_(correction)
+        if cfg.get("grad_clip", 0) > 0:
+            nn.utils.clip_grad_norm_(model.parameters(), cfg["grad_clip"])
+        scaler.step(optimizer)
+        scaler.update()
+        optimizer.zero_grad()
+        scheduler.step()
 
     avg_loss = total_loss / max(num_batches, 1)
     results = metrics.compute()
@@ -176,7 +187,8 @@ def validate(model, dataloader, criterion, device, cfg):
             "extrinsics": extrinsics,
         }
 
-        with autocast(enabled=cfg.get("use_amp", True)):
+        amp_enabled = cfg.get("use_amp", True) and device.type == "cuda"
+        with torch.amp.autocast("cuda", enabled=amp_enabled):
             output = model(model_input)
             target = bev_gt.unsqueeze(1)
             loss, loss_dict = criterion(output["predictions"], target)
@@ -198,31 +210,49 @@ def main():
     parser.add_argument("--config", type=str, required=True)
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--gpu", type=int, default=0)
+    parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args()
+    configure_logging(args.log_level)
+
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+    except ImportError as exc:
+        raise RuntimeError(
+            "Training requires TensorBoard. Install it inside the active environment with "
+            "'python -m pip install -r requirements/training.txt'."
+        ) from exc
 
     # Load config
     cfg = load_config(args.config)
     model_cfg = cfg["model"]
     data_cfg = cfg["data"]
     train_cfg = cfg["training"]
+    validate_nuscenes_layout(data_cfg["dataroot"], data_cfg["version"])
 
     # Device
     device = torch.device(f"cuda:{args.gpu}" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
+    LOGGER.info("Using device: %s", device)
 
     # Build model
     model = BEVOcc(cfg).to(device)
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"Model parameters: {num_params / 1e6:.1f}M")
+    LOGGER.info("Model parameters: %.1fM", num_params / 1e6)
 
     # Build dataset & dataloader
     from nuscenes.nuscenes import NuScenes
-    from data.nuscenes_dataset import NuScenesBEVDataset, collate_fn
+    from bevocc.data import NuScenesBEVDataset, collate_fn
 
     nusc = NuScenes(version=data_cfg["version"], dataroot=data_cfg["dataroot"], verbose=True)
 
-    train_dataset = NuScenesBEVDataset(nusc, split=data_cfg["train_split"], config=data_cfg)
-    val_dataset = NuScenesBEVDataset(nusc, split=data_cfg["val_split"], config=data_cfg)
+    expected_shape = bev_grid_shape(cfg)
+    train_dataset = NuScenesBEVDataset(
+        nusc, split=data_cfg["train_split"], config=data_cfg,
+        expected_bev_shape=expected_shape,
+    )
+    val_dataset = NuScenesBEVDataset(
+        nusc, split=data_cfg["val_split"], config=data_cfg,
+        expected_bev_shape=expected_shape,
+    )
 
     train_loader = DataLoader(
         train_dataset, batch_size=train_cfg["batch_size"],
@@ -246,11 +276,14 @@ def main():
 
     # Optimizer & scheduler
     optimizer = build_optimizer(model, train_cfg)
-    steps_per_epoch = len(train_loader) // train_cfg["accumulation_steps"]
+    import math
+    steps_per_epoch = math.ceil(len(train_loader) / train_cfg["accumulation_steps"])
     scheduler = build_scheduler(optimizer, train_cfg, steps_per_epoch)
 
     # Mixed precision scaler
-    scaler = GradScaler(enabled=train_cfg.get("use_amp", True))
+    scaler = torch.amp.GradScaler(
+        "cuda", enabled=train_cfg.get("use_amp", True) and device.type == "cuda"
+    )
 
     # TensorBoard
     writer = SummaryWriter("runs/bevocc")
@@ -264,13 +297,21 @@ def main():
         optimizer.load_state_dict(ckpt["optimizer"])
         start_epoch = ckpt["epoch"] + 1
         best_iou = ckpt.get("best_iou", 0.0)
-        print(f"Resumed from epoch {start_epoch}, best IoU: {best_iou:.4f}")
+        if "scheduler" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler"])
+        else:
+            LOGGER.warning("Resume checkpoint has no scheduler state; LR continuity is unverified.")
+        if "scaler" in ckpt:
+            scaler.load_state_dict(ckpt["scaler"])
+        else:
+            LOGGER.warning("Resume checkpoint has no AMP scaler state.")
+        LOGGER.info("Resumed from epoch %d, best IoU %.4f", start_epoch, best_iou)
 
     # Checkpoint dir
     os.makedirs(train_cfg["checkpoint_dir"], exist_ok=True)
 
     # Training loop
-    print(f"\nStarting training for {train_cfg['epochs']} epochs...")
+    LOGGER.info("Starting training for %d epochs", train_cfg["epochs"])
     for epoch in range(start_epoch, train_cfg["epochs"]):
         t0 = time.time()
 
@@ -288,10 +329,12 @@ def main():
         elapsed = time.time() - t0
 
         # Log
-        print(f"\nEpoch {epoch} ({elapsed:.0f}s)")
-        print(f"  Train Loss: {train_loss:.4f}  IoU: {train_metrics['occupancy_iou']:.4f}")
-        print(f"  Val   Loss: {val_loss:.4f}  IoU: {val_metrics['occupancy_iou']:.4f}  "
-              f"DWE: {val_metrics['distance_weighted_error']:.4f}")
+        LOGGER.info(
+            "Epoch %d (%.0fs) train_loss=%.4f train_iou=%.4f "
+            "val_loss=%.4f val_iou=%.4f val_dwe=%.4f",
+            epoch, elapsed, train_loss, train_metrics["occupancy_iou"],
+            val_loss, val_metrics["occupancy_iou"], val_metrics["distance_weighted_error"],
+        )
 
         if writer:
             writer.add_scalar("val/loss", val_loss, epoch)
@@ -307,6 +350,9 @@ def main():
             "epoch": epoch,
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "scaler": scaler.state_dict(),
+            "config": cfg,
             "best_iou": best_iou,
             "val_metrics": val_metrics,
         }
@@ -316,9 +362,9 @@ def main():
         torch.save(ckpt, os.path.join(train_cfg["checkpoint_dir"], "latest.pth"))
         if is_best:
             torch.save(ckpt, os.path.join(train_cfg["checkpoint_dir"], "best.pth"))
-            print(f"  ★ New best IoU: {best_iou:.4f}")
+            LOGGER.info("New best IoU: %.4f", best_iou)
 
-    print(f"\nTraining complete. Best val IoU: {best_iou:.4f}")
+    LOGGER.info("Training complete. Best validation IoU: %.4f", best_iou)
     writer.close()
 
 

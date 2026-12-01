@@ -1,0 +1,4 @@
+nuscenes-devkit==1.2.0
+pyquaternion==0.9.9
+tqdm==4.67.1
+matplotlib==3.9.2

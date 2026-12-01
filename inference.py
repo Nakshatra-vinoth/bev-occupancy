@@ -18,26 +18,37 @@ Usage:
 """
 
 import argparse
-import importlib.util
+import logging
 import os
 import numpy as np
 import torch
-from torch.cuda.amp import autocast
 
-import cv2
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.colors import LinearSegmentedColormap
-
-from models.bevocc import BEVOcc
+matplotlib = None
+plt = None
+LinearSegmentedColormap = None
 
 
-def load_config(config_path):
-    spec = importlib.util.spec_from_file_location("config", config_path)
-    cfg_module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cfg_module)
-    return cfg_module.config
+def _load_matplotlib():
+    """Load the optional plotting stack only for visualization execution."""
+    global matplotlib, plt, LinearSegmentedColormap
+    try:
+        import matplotlib as _matplotlib
+        _matplotlib.use("Agg")
+        import matplotlib.pyplot as _plt
+        from matplotlib.colors import LinearSegmentedColormap as _colormap
+    except ImportError as exc:
+        raise RuntimeError(
+            "Visualization requires matplotlib. Install the nuScenes/visualization "
+            "dependencies with 'python -m pip install -r requirements/nuscenes.txt'."
+        ) from exc
+    matplotlib, plt, LinearSegmentedColormap = _matplotlib, _plt, _colormap
+
+from bevocc.config import bev_grid_shape, load_config
+from bevocc.data import validate_nuscenes_layout
+from bevocc.logging_utils import configure_logging
+from bevocc.models import BEVOcc
+
+LOGGER = logging.getLogger("bevocc.inference")
 
 
 def visualize_bev(pred_prob, gt=None, save_path=None, title="BEV Occupancy"):
@@ -158,9 +169,14 @@ def main():
     parser.add_argument("--output-dir", type=str, default="vis")
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args()
+    configure_logging(args.log_level)
+    _load_matplotlib()
 
     cfg = load_config(args.config)
+    data_cfg = cfg["data"]
+    validate_nuscenes_layout(data_cfg["dataroot"], data_cfg["version"])
     device = torch.device(f"cuda:{args.gpu}" if torch.cuda.is_available() else "cpu")
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -172,16 +188,22 @@ def main():
 
     # Build dataset
     from nuscenes.nuscenes import NuScenes
-    from data.nuscenes_dataset import NuScenesBEVDataset, collate_fn
+    from bevocc.data import NuScenesBEVDataset
 
-    data_cfg = cfg["data"]
     nusc = NuScenes(version=data_cfg["version"], dataroot=data_cfg["dataroot"], verbose=True)
-    val_dataset = NuScenesBEVDataset(nusc, split="val", config=data_cfg)
+    val_dataset = NuScenesBEVDataset(
+        nusc, split=data_cfg["val_split"], config=data_cfg,
+        expected_bev_shape=bev_grid_shape(cfg),
+    )
 
     # Select samples
     if args.sample_token:
         indices = [i for i, t in enumerate(val_dataset.samples)
                    if t == args.sample_token]
+        if not indices:
+            raise ValueError(
+                f"Sample token {args.sample_token!r} is not present in the configured validation split."
+            )
     else:
         import random
         indices = random.sample(range(len(val_dataset)), min(args.num_samples, len(val_dataset)))
@@ -201,7 +223,7 @@ def main():
         }
 
         # Predict
-        with torch.no_grad(), autocast(enabled=True):
+        with torch.no_grad(), torch.amp.autocast("cuda", enabled=device.type == "cuda"):
             output = model(batch)
 
         pred_prob = torch.sigmoid(output["predictions"][0]).squeeze().cpu().numpy()

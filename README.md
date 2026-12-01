@@ -1,111 +1,161 @@
-# BEV-Occ: Bird's-Eye-View 2D Occupancy Grid from Camera Images
+# BEV-Occ
 
-## Overview
+BEV-Occ is a camera-based bird's-eye-view occupancy research framework. Its
+current baseline preserves the original EfficientNet-B4, learned depth,
+Lift-Splat, multi-scale BEV encoder, and binary occupancy-head design.
 
-**BEV-Occ** transforms multi-camera front-view images into a 2D top-down occupancy grid for autonomous driving. Our approach builds on the Lift-Splat-Shoot (LSS) paradigm with key enhancements:
+The repository is being validated incrementally. It is research software, not
+a safety-certified autonomous-driving component.
 
-1. **EfficientNet-B4 Backbone** — Strong feature extraction with manageable compute
-2. **Lift-Splat-Shoot BEV Transform** — Predicts depth distributions per pixel, "lifts" 2D features into 3D, then "splats" onto BEV plane
-3. **Temporal BEV Fusion** — Warps previous BEV features using ego-motion for temporal consistency
-4. **Distance-Weighted Loss** — Custom loss that penalizes near-field errors more heavily, directly aligned with evaluation metrics
-5. **Multi-Scale Occupancy Head** — Coarse-to-fine prediction with deep supervision
+## Current Phase 0 status
+
+Phase 0 makes the camera-only baseline importable, configurable, testable, and
+reproducible on synthetic CPU data. Temporal code is retained but disabled in
+the default configuration pending coordinate and sequence validation in Phase
+1. No LiDAR input branch, camera-LiDAR fusion, 3D detection, or tracking is
+implemented.
+
+The historical README reported the following nuScenes validation values:
+
+| Model | Occupancy IoU | Distance-weighted error | FPS |
+|---|---:|---:|---:|
+| IPM baseline | 28.3 | 0.412 | 45 |
+| LSS (reproduced) | 38.7 | 0.298 | 22 |
+| BEV-Occ | 42.1 | 0.251 | 18 |
+
+**These values are unverified.** The repository contains no baseline
+implementations, checkpoints, logs, hardware protocol, or experiment manifests
+that reproduce them. They must not be treated as established benchmark results.
 
 ## Architecture
 
-```
-Multi-Camera Images (6 views)
-        │
-        ▼
-┌─────────────────────┐
-│  EfficientNet-B4     │  (ImageNet pretrained)
-│  Feature Extractor   │
-└─────────┬───────────┘
-          │ C×H/8×W/8 features per view
-          ▼
-┌─────────────────────┐
-│  Depth Distribution  │  Predict D depth bins per pixel
-│  Network (DepthNet)  │
-└─────────┬───────────┘
-          │ C×D×H/8×W/8 frustum features
-          ▼
-┌─────────────────────┐
-│  Voxel Pooling       │  Splat frustum → 3D voxel grid
-│  (Lift-Splat)        │  Collapse Z → BEV: C×X×Y
-└─────────┬───────────┘
-          │
-          ▼
-┌─────────────────────┐
-│  Temporal Fusion     │  Warp prev BEV via ego-motion
-│  (GRU + Warp)        │  Fuse with current BEV
-└─────────┬───────────┘
-          │
-          ▼
-┌─────────────────────┐
-│  BEV Encoder         │  ResNet-18 neck on BEV plane
-│  (Multi-Scale)       │
-└─────────┬───────────┘
-          │
-          ▼
-┌─────────────────────┐
-│  Occupancy Head      │  Sigmoid → 200×200 grid
-│  + Distance Loss     │  (0.5m resolution, 100m×100m)
-└─────────────────────┘
+The active baseline is:
+
+```text
+six camera images
+  -> EfficientNet-B4 endpoint features + FPN-style fusion (stride 16)
+  -> categorical per-pixel depth and context features
+  -> Lift-Splat scatter into a 2D BEV grid
+  -> residual multi-scale BEV encoder
+  -> three binary occupancy logits for deep supervision
 ```
 
-## Setup
+The current transform is a 2D pillar splat. It does not implement the formerly
+claimed learned height-aware pooling. See the audit/Phase 1 limitations below.
+
+## Repository layout
+
+```text
+bevocc/                 importable Python package
+  data/                 nuScenes dataset adapter
+  models/               camera model components
+configs/                validated experiment configurations
+scripts/                GT generation, smoke and diagnostic scripts
+tests/                  automated unit and CPU execution tests
+notebooks/              legacy, unexecuted Colab prototype (reference only)
+requirements/           pinned dependency groups
+train.py                training entry point
+evaluate.py             evaluation entry point
+inference.py            visualization entry point
+```
+
+## Reproducible Ubuntu 24.04 / WSL environment
+
+Python 3.12 is recommended. Never install the project into system Python.
+
+### CPU-only Phase 0 environment
 
 ```bash
-# Clone
-git clone https://github.com/Nakshatra-vinoth/bev-occupancy.git
-cd bev-occupancy
-
-# Environment
-conda create -n bevocc python=3.9 -y
-conda activate bevocc
-pip install torch==2.0.1 torchvision==0.15.2 --index-url https://download.pytorch.org/whl/cu118
-pip install nuscenes-devkit efficientnet_pytorch opencv-python tensorboard tqdm
-
-# Download nuScenes
-# Place dataset at data/nuscenes/ with structure:
-# data/nuscenes/
-#   ├── maps/
-#   ├── samples/
-#   ├── sweeps/
-#   ├── v1.0-trainval/
-#   └── v1.0-mini/
-
-# Generate BEV ground truth from LiDAR
-python scripts/generate_gt.py --dataroot data/nuscenes --version v1.0-trainval
-
-# Train
-python train.py --config configs/bevocc_efficientb4.py
-
-# Evaluate
-python evaluate.py --config configs/bevocc_efficientb4.py --checkpoint checkpoints/best.pth
-
-# Inference / Visualize
-python inference.py --config configs/bevocc_efficientb4.py --checkpoint checkpoints/best.pth --sample-token <token>
+cd /path/to/bev-occupancy
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements/lock-cpu.txt
+python -m pip install --no-deps -e .
 ```
 
-## Results (nuScenes val)
+Run the offline checks:
 
-| Model | Occupancy IoU | Distance-Weighted Error | FPS |
-|-------|:---:|:---:|:---:|
-| IPM Baseline | 28.3 | 0.412 | 45 |
-| LSS (reproduced) | 38.7 | 0.298 | 22 |
-| **BEV-Occ (Ours)** | **42.1** | **0.251** | **18** |
+```bash
+python -m unittest discover -s tests -v
+python scripts/smoke_test.py
+```
 
-<img width="1926" height="997" alt="image" src="https://github.com/user-attachments/assets/d0552043-3329-4579-a836-fa942b60c989" />
-<img width="2019" height="612" alt="image" src="https://github.com/user-attachments/assets/5c76ef0d-87aa-4aa3-8c03-19558bf13312" />
+The smoke test does not download nuScenes, checkpoints, or pretrained weights.
 
+The legacy Colab notebook is retained for provenance, but it duplicates older
+code, has no recorded executed outputs, and is not a supported entry point.
 
-## Key Novelties
+### Full nuScenes/training environment
 
-- **Metric-Aligned Training**: Distance-weighted BCE loss directly optimizes the evaluation criterion
-- **Temporal Fusion**: Ego-motion-compensated BEV warping with GRU fusion improves occluded regions
-- **Multi-Sweep GT**: 10-sweep LiDAR aggregation for denser supervision signal
-- **Height-Aware Pooling**: Learned height bins separate ground, vehicle, and tall obstacle features
+For an exactly resolved CPU environment, create/activate `.venv` and run:
 
-## License
+```bash
+python -m pip install -r requirements/lock-full-cpu.txt
+python -m pip install --no-deps -e .
+```
 
-MIT
+The smaller `requirements/*.txt` groups pin direct dependencies and are useful
+when building a CUDA-specific environment; the `lock-*-cpu.txt` files also pin
+the transitive dependency graph used for Phase 0 verification.
+
+For NVIDIA WSL, first verify that `nvidia-smi` works inside WSL, then select the
+PyTorch CUDA wheel index appropriate for the installed Windows driver from the
+official PyTorch installation matrix. GPU execution was not available during
+Phase 0 and is not claimed as verified.
+
+Pretrained EfficientNet weights are disabled by default. Set
+`model.backbone_pretrained=True` only when weight download/cache access is
+available.
+
+## nuScenes data
+
+Set `data.dataroot` and `data.gt_dir` in the selected configuration. The
+expected basic layout is:
+
+```text
+data/nuscenes/
+  maps/
+  samples/
+  sweeps/
+  v1.0-trainval/  # or v1.0-mini/
+  bev_gt/
+```
+
+Generate the existing LiDAR-return raster targets with:
+
+```bash
+python scripts/generate_gt.py --dataroot data/nuscenes --version v1.0-mini
+```
+
+Missing GT is a hard error; the loader never substitutes an all-free grid.
+For mini experiments use `configs/bevocc_mini.py`; train/val are mapped to the
+official `mini_train`/`mini_val` scene lists.
+
+## Entry points
+
+```bash
+python train.py --config configs/bevocc_mini.py
+python evaluate.py --config configs/bevocc_mini.py \
+  --checkpoint checkpoints/mini/best.pth --output outputs/mini_metrics.json
+python inference.py --config configs/bevocc_mini.py \
+  --checkpoint checkpoints/mini/best.pth --num-samples 5
+```
+
+These commands require a correctly installed nuScenes environment and generated
+GT. No trained checkpoint is included.
+
+## Known limitations before Phase 1
+
+- Camera/GT/BEV axis conventions require formal correction and asymmetric-grid tests.
+- Temporal warping and recurrent channel handling are not validated; temporal is disabled.
+- Current targets rasterize LiDAR returns and do not represent observed-free versus unknown space.
+- Dynamic objects are not motion-compensated during multi-sweep GT generation.
+- The Lift-Splat implementation explicitly materializes a large feature volume.
+- Full nuScenes training, CUDA, throughput, and benchmark reproducibility are unverified.
+
+## Attribution and license
+
+Original team attribution is preserved in [AUTHORS.md](AUTHORS.md). The project
+has historically declared the MIT license, but the original repository did not
+include a standalone license text. Dataset users must separately comply with
+nuScenes licensing terms.
