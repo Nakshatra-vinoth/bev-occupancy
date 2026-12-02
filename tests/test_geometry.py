@@ -12,7 +12,7 @@ from bevocc.data import (
 )
 from bevocc.geometry import BEVGrid, transform_points
 from bevocc.models.bev_transform import LiftSplat
-from scripts.generate_gt import create_occupancy_grid
+from bevocc.occupancy import GroundFilterConfig, RaycastConfig, create_observed_occupancy
 from inference import ego_grid_position
 
 
@@ -39,12 +39,14 @@ class BEVConventionTests(unittest.TestCase):
 
     def test_lift_splat_and_gt_use_same_y_x_axis_order(self):
         points = np.array([[1.2, 2.2, 0.0]], dtype=np.float32)
-        gt = create_occupancy_grid(
+        gt = create_observed_occupancy(
             points, x_bound=self.grid.x_bound, y_bound=self.grid.y_bound,
-            z_min=-1.0, z_max=1.0,
+            sensor_origin=(0.0, 0.0),
+            ground_config=GroundFilterConfig(method="none"),
+            raycast_config=RaycastConfig(min_range=0.0, max_range=10.0),
         )
-        self.assertEqual(gt.shape, (4, 6))
-        self.assertEqual(gt[3, 3], 1.0)  # iy=3, ix=3
+        self.assertEqual(gt.occupancy.shape, (4, 6))
+        self.assertEqual(gt.occupancy[3, 3], 1.0)  # iy=3, ix=3
 
         lift = LiftSplat(
             feat_dim=1, depth_channels=1, x_bound=self.grid.x_bound,

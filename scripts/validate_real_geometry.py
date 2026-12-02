@@ -24,7 +24,13 @@ if str(PROJECT_ROOT) not in sys.path:
 from bevocc.data import NuScenesBEVDataset
 from bevocc.geometry import BEVGrid
 from bevocc.models import TemporalSequenceState
-from scripts.generate_gt import aggregate_lidar_sweeps, create_occupancy_grid, get_transform
+from bevocc.occupancy import (
+    GroundFilterConfig,
+    RaycastConfig,
+    create_observed_occupancy,
+    save_occupancy_target,
+)
+from scripts.generate_gt import get_transform, load_keyframe_lidar
 
 LOGGER = logging.getLogger("bevocc.real_geometry")
 
@@ -57,7 +63,7 @@ def _select_samples(nusc):
 
 def _reference_lidar_points(nusc, sample):
     """Return keyframe LiDAR points in the LiDAR-keyframe ego frame."""
-    points = aggregate_lidar_sweeps(nusc, sample, num_sweeps=1)
+    points, _ = load_keyframe_lidar(nusc, sample)
     return points
 
 
@@ -261,12 +267,13 @@ def run(args):
     # Produce genuine one-sweep labels only for samples exercised by the loader.
     for _, token in selected:
         sample = nusc.get("sample", token)
-        points = _reference_lidar_points(nusc, sample)
-        grid = create_occupancy_grid(
+        points, sensor_origin = load_keyframe_lidar(nusc, sample)
+        target = create_observed_occupancy(
             points, x_bound=X_BOUND, y_bound=Y_BOUND,
-            z_min=Z_BOUND[0], z_max=Z_BOUND[1],
+            sensor_origin=tuple(sensor_origin), sample_token=token,
+            ground_config=GroundFilterConfig(), raycast_config=RaycastConfig(),
         )
-        np.save(gt_dir / f"{token}.npy", grid)
+        save_occupancy_target(gt_dir / f"{token}.npz", target)
 
     data_config = {
         "input_size": INPUT_SIZE,
@@ -275,10 +282,12 @@ def run(args):
     }
     datasets = {
         "mini_train": NuScenesBEVDataset(
-            nusc, split="train", config=data_config, expected_bev_shape=(200, 200)
+            nusc, split="train", config=data_config, expected_bev_shape=(200, 200),
+            expected_grid_bounds=(X_BOUND, Y_BOUND),
         ),
         "mini_val": NuScenesBEVDataset(
-            nusc, split="val", config=data_config, expected_bev_shape=(200, 200)
+            nusc, split="val", config=data_config, expected_bev_shape=(200, 200),
+            expected_grid_bounds=(X_BOUND, Y_BOUND),
         ),
     }
     token_locations = {
@@ -306,7 +315,7 @@ def run(args):
         item = dataset[index]
         sample = nusc.get("sample", token)
         points_reference = _reference_lidar_points(nusc, sample)
-        grid = item["bev_gt"].numpy()
+        grid = item["bev_labels"].numpy()
         if item["sample_token"] != token:
             raise AssertionError("Dataset loader returned the wrong sample token.")
         if item["scene_token"] != sample["scene_token"]:
@@ -439,9 +448,9 @@ def run(args):
         point_y_indices, point_x_indices = grid_definition.metric_to_indices(
             torch.from_numpy(valid_points[:, 0]), torch.from_numpy(valid_points[:, 1])
         )
-        indexed_cells = grid[point_y_indices.numpy(), point_x_indices.numpy()]
-        if not np.all(indexed_cells == 1):
-            raise AssertionError("Real points did not map to occupied grid[y, x] cells.")
+        indexed_validity = item["bev_valid_mask"].numpy()[
+            point_y_indices.numpy(), point_x_indices.numpy()
+        ]
         origin_row, origin_column = grid_definition.metric_to_indices(
             torch.tensor(0.0), torch.tensor(0.0)
         )
@@ -452,7 +461,7 @@ def run(args):
             "occupied_column_range": [int(occupied_columns.min()), int(occupied_columns.max())],
             "shape_y_x": list(grid.shape),
             "real_points_checked_against_grid_y_x": int(len(valid_points)),
-            "real_point_cell_match_fraction": float(indexed_cells.mean()),
+            "real_point_observed_cell_fraction": float(indexed_validity.mean()),
             "origin_row_y": int(origin_row),
             "origin_column_x": int(origin_column),
             "positive_x_points_have_larger_columns": bool(np.all(

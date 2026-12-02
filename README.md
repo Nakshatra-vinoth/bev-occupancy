@@ -7,14 +7,19 @@ Lift-Splat, multi-scale BEV encoder, and binary occupancy-head design.
 The repository is being validated incrementally. It is research software, not
 a safety-certified autonomous-driving component.
 
-## Current Phase 1 status
+## Current Phase 2 status
 
 Phase 0 made the camera-only baseline importable and reproducible. Phase 1
 standardizes BEV tensors as `[batch, channels, y, x]`, corrects camera-to-keyframe
 transforms, verifies stride-16 backbone output, and repairs temporal warping and
-ConvGRU channel handling. Temporal fusion is synthetically verified but remains
-opt-in pending real nuScenes sequence validation. No LiDAR input branch,
-camera-LiDAR fusion, 3D detection, or tracking is implemented.
+ConvGRU channel handling. Geometry and temporal sequencing have also passed a
+nuScenes mini real-data gate. Temporal fusion remains opt-in. No LiDAR input
+branch, camera-LiDAR fusion, 3D detection, or tracking is implemented.
+
+Phase 2 adds single-sweep LiDAR ray supervision with explicit FREE, OCCUPIED
+and UNKNOWN semantics. The model remains camera-only and binary; a validity
+mask excludes UNKNOWN cells from loss and metrics. See
+[docs/occupancy-supervision.md](docs/occupancy-supervision.md).
 
 The historical README reported the following nuScenes validation values:
 
@@ -124,10 +129,11 @@ data/nuscenes/
   bev_gt/
 ```
 
-Generate the existing LiDAR-return raster targets with:
+Generate metadata-backed observed occupancy targets with:
 
 ```bash
-python scripts/generate_gt.py --dataroot data/nuscenes --version v1.0-mini
+python scripts/generate_gt.py --dataroot data/nuscenes --version v1.0-mini \
+  --num-sweeps 1
 ```
 
 Missing GT is a hard error; the loader never substitutes an all-free grid.
@@ -147,14 +153,16 @@ python inference.py --config configs/bevocc_mini.py \
 These commands require a correctly installed nuScenes environment and generated
 GT. No trained checkpoint is included.
 
-## Known limitations after Phase 1
+## Known limitations after Phase 2
 
-- Geometry and temporal behavior are verified only with synthetic CPU inputs;
-  real nuScenes calibration and sequence behavior remain unvalidated.
+- Geometry and temporal behavior passed synthetic and nuScenes mini validation,
+  but full trainval and CUDA execution remain unverified.
 - Temporal training currently supports one ordered stream (`batch_size=1`) and
   detached hidden state between frames, not full backpropagation through time.
-- Current targets rasterize LiDAR returns and do not represent observed-free versus unknown space.
-- Dynamic objects are not motion-compensated during multi-sweep GT generation.
+- Ground filtering assumes a locally planar road and requires QA on ramps,
+  banks and uneven terrain.
+- Multi-sweep supervision is disabled because dynamic compensation is not
+  implemented.
 - The Lift-Splat implementation explicitly materializes a large feature volume.
 - Full nuScenes training, CUDA, throughput, and benchmark reproducibility are unverified.
 

@@ -3,5 +3,9 @@
 from .config import ConfigError, load_config, validate_config
 from .geometry import BEVGrid
 from .models import BEVOcc
+from .occupancy import OccupancyLabel
 
-__all__ = ["BEVOcc", "BEVGrid", "ConfigError", "load_config", "validate_config"]
+__all__ = [
+    "BEVOcc", "BEVGrid", "OccupancyLabel", "ConfigError", "load_config",
+    "validate_config",
+]

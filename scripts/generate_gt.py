@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # scripts/generate_gt.py
 """
-Generate BEV occupancy ground truth from nuScenes LiDAR point clouds.
+Generate observed BEV occupancy ground truth from nuScenes LiDAR rays.
 
-For each sample, aggregates multi-sweep LiDAR points, projects them
-to the ego frame, and creates a 2D occupancy grid.
+Phase 2 emits binary occupancy, an explicit validity mask and a three-state
+UNKNOWN/FREE/OCCUPIED grid. Generation defaults to one sweep. Multi-sweep
+generation is rejected because ego-only aggregation would create dynamic trails.
 
 Usage:
     python scripts/generate_gt.py --dataroot data/nuscenes --version v1.0-trainval
@@ -14,6 +15,13 @@ Usage:
 import argparse
 import os
 import numpy as np
+
+from bevocc.occupancy import (
+    GroundFilterConfig,
+    RaycastConfig,
+    create_observed_occupancy,
+    save_occupancy_target,
+)
 try:
     from tqdm import tqdm
     from pyquaternion import Quaternion
@@ -34,122 +42,21 @@ def get_transform(translation, rotation):
     return T
 
 
-def aggregate_lidar_sweeps(nusc, sample, num_sweeps=10):
-    """
-    Aggregate LiDAR points from multiple sweeps into the current ego frame.
-    
-    More sweeps = denser point cloud = better ground truth.
-    """
-    # Get current LIDAR sample data
-    lidar_token = sample["data"]["LIDAR_TOP"]
-    sd = nusc.get("sample_data", lidar_token)
-
-    # Current ego pose
-    ego_pose = nusc.get("ego_pose", sd["ego_pose_token"])
-    T_ego_to_global = get_transform(ego_pose["translation"], ego_pose["rotation"])
-    T_global_to_ego = np.linalg.inv(T_ego_to_global)
-
-    # Current sensor calibration
-    calib = nusc.get("calibrated_sensor", sd["calibrated_sensor_token"])
-    T_sensor_to_ego = get_transform(calib["translation"], calib["rotation"])
-
-    all_points = []
-
-    # Current sweep
-    pc_path = os.path.join(nusc.dataroot, sd["filename"])
-    pc = LidarPointCloud.from_file(pc_path)
-    points = pc.points[:3, :].T  # (N, 3) in sensor frame
-
-    # Sensor → ego frame
-    points_h = np.hstack([points, np.ones((len(points), 1))])
-    points_ego = (T_sensor_to_ego @ points_h.T).T[:, :3]
-    all_points.append(points_ego)
-
-    # Previous sweeps
-    current_sd = sd
-    for _ in range(num_sweeps - 1):
-        if current_sd["prev"] == "":
-            break
-        current_sd = nusc.get("sample_data", current_sd["prev"])
-
-        # Load point cloud
-        pc_path = os.path.join(nusc.dataroot, current_sd["filename"])
-        pc = LidarPointCloud.from_file(pc_path)
-        points = pc.points[:3, :].T
-
-        # Sweep sensor → sweep ego
-        sweep_calib = nusc.get(
-            "calibrated_sensor", current_sd["calibrated_sensor_token"]
-        )
-        T_sweep_sensor_to_ego = get_transform(
-            sweep_calib["translation"], sweep_calib["rotation"]
-        )
-
-        # Sweep ego → global
-        sweep_ego_pose = nusc.get("ego_pose", current_sd["ego_pose_token"])
-        T_sweep_ego_to_global = get_transform(
-            sweep_ego_pose["translation"], sweep_ego_pose["rotation"]
-        )
-
-        # Full chain: sweep_sensor → sweep_ego → global → current_ego
-        T_full = T_global_to_ego @ T_sweep_ego_to_global @ T_sweep_sensor_to_ego
-        points_h = np.hstack([points, np.ones((len(points), 1))])
-        points_ego = (T_full @ points_h.T).T[:, :3]
-        all_points.append(points_ego)
-
-    return np.concatenate(all_points, axis=0)
-
-
-def create_occupancy_grid(points, x_bound=(-50.0, 50.0, 0.5),
-                          y_bound=(-50.0, 50.0, 0.5),
-                          z_min=-3.0, z_max=3.0,
-                          min_points=1):
-    """
-    Create a 2D BEV occupancy grid from 3D LiDAR points.
-    
-    Args:
-        points: (N, 3) points in ego frame
-        x_bound, y_bound: grid bounds [min, max, resolution]
-        z_min, z_max: height filter (ignore ground below z_min)
-        min_points: minimum points in a cell to mark as occupied
-    
-    Returns:
-        grid: (ny, nx) binary occupancy tensor with axes ``[y, x]``
-    """
-    nx = int((x_bound[1] - x_bound[0]) / x_bound[2])  # 200
-    ny = int((y_bound[1] - y_bound[0]) / y_bound[2])  # 200
-
-    # Filter by height (remove ground returns and sky)
-    mask = (points[:, 2] >= z_min) & (points[:, 2] <= z_max)
-    points = points[mask]
-
-    # Filter by BEV bounds
-    mask = (
-        (points[:, 0] >= x_bound[0]) & (points[:, 0] < x_bound[1]) &
-        (points[:, 1] >= y_bound[0]) & (points[:, 1] < y_bound[1])
+def load_keyframe_lidar(nusc, sample):
+    """Load one keyframe sweep in reference ego coordinates and its ray origin."""
+    lidar_data = nusc.get("sample_data", sample["data"]["LIDAR_TOP"])
+    calibration = nusc.get(
+        "calibrated_sensor", lidar_data["calibrated_sensor_token"]
     )
-    points = points[mask]
-
-    if len(points) == 0:
-        return np.zeros((ny, nx), dtype=np.float32)
-
-    # Compute grid indices
-    x_idx = ((points[:, 0] - x_bound[0]) / x_bound[2]).astype(np.int32)
-    y_idx = ((points[:, 1] - y_bound[0]) / y_bound[2]).astype(np.int32)
-
-    # Clamp
-    x_idx = np.clip(x_idx, 0, nx - 1)
-    y_idx = np.clip(y_idx, 0, ny - 1)
-
-    # Count points per cell
-    # Canonical BEV storage is row=y, column=x.
-    grid = np.zeros((ny, nx), dtype=np.float32)
-    np.add.at(grid, (y_idx, x_idx), 1)
-
-    # Binary: occupied if >= min_points
-    grid = (grid >= min_points).astype(np.float32)
-
-    return grid
+    sensor_to_ego = get_transform(calibration["translation"], calibration["rotation"])
+    point_cloud = LidarPointCloud.from_file(
+        os.path.join(nusc.dataroot, lidar_data["filename"])
+    )
+    points = point_cloud.points[:3].T
+    points_h = np.column_stack((points, np.ones(len(points))))
+    points_ego = (sensor_to_ego @ points_h.T).T[:, :3]
+    sensor_origin = sensor_to_ego[:2, 3]
+    return points_ego, sensor_origin
 
 
 def main():
@@ -158,13 +65,29 @@ def main():
             "Ground-truth generation requires nuScenes dependencies. Install them with "
             "'python -m pip install -r requirements/nuscenes.txt'."
         ) from _NUSCENES_IMPORT_ERROR
-    parser = argparse.ArgumentParser(description="Generate BEV GT from LiDAR")
+    parser = argparse.ArgumentParser(description="Generate observed BEV GT from LiDAR rays")
     parser.add_argument("--dataroot", type=str, default="data/nuscenes")
     parser.add_argument("--version", type=str, default="v1.0-mini")
     parser.add_argument("--output-dir", type=str, default=None)
-    parser.add_argument("--num-sweeps", type=int, default=10)
+    parser.add_argument("--num-sweeps", type=int, default=1)
     parser.add_argument("--x-bound", nargs=3, type=float, default=[-50.0, 50.0, 0.5])
     parser.add_argument("--y-bound", nargs=3, type=float, default=[-50.0, 50.0, 0.5])
+    parser.add_argument("--sample-token", action="append", default=[])
+    parser.add_argument("--max-samples", type=int, default=None)
+    parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument(
+        "--ground-method", choices=["plane_ransac", "height", "none"],
+        default="plane_ransac",
+    )
+    parser.add_argument("--ground-distance-threshold", type=float, default=0.20)
+    parser.add_argument("--ground-max-slope-degrees", type=float, default=10.0)
+    parser.add_argument("--ground-height-threshold", type=float, default=0.25)
+    parser.add_argument("--min-range", type=float, default=1.0)
+    parser.add_argument("--max-range", type=float, default=50.0)
+    parser.add_argument("--endpoint-z-min", type=float, default=-1.5)
+    parser.add_argument("--endpoint-z-max", type=float, default=3.0)
+    parser.add_argument("--min-free-rays", type=int, default=1)
+    parser.add_argument("--min-occupied-points", type=int, default=1)
     args = parser.parse_args()
 
     from bevocc.data import validate_nuscenes_layout
@@ -178,46 +101,70 @@ def main():
     print(f"Loading nuScenes {args.version}...")
     nusc = NuScenes(version=args.version, dataroot=args.dataroot, verbose=True)
 
-    print(f"Generating BEV GT with {args.num_sweeps} sweeps...")
+    if args.num_sweeps != 1:
+        raise ValueError(
+            "Phase 2 generation supports --num-sweeps 1 only. Dynamic-object "
+            "compensation has not been implemented or verified."
+        )
+    if args.max_samples is not None and args.max_samples <= 0:
+        raise ValueError("--max-samples must be positive.")
+
+    ground_config = GroundFilterConfig(
+        method=args.ground_method,
+        distance_threshold=args.ground_distance_threshold,
+        max_slope_degrees=args.ground_max_slope_degrees,
+        height_threshold=args.ground_height_threshold,
+    )
+    raycast_config = RaycastConfig(
+        min_range=args.min_range,
+        max_range=args.max_range,
+        endpoint_z_min=args.endpoint_z_min,
+        endpoint_z_max=args.endpoint_z_max,
+        min_free_rays=args.min_free_rays,
+        min_occupied_points=args.min_occupied_points,
+    )
+    if args.sample_token:
+        requested = set(args.sample_token)
+        samples = [sample for sample in nusc.sample if sample["token"] in requested]
+        missing = requested.difference(sample["token"] for sample in samples)
+        if missing:
+            raise ValueError(f"Unknown sample tokens: {sorted(missing)}")
+    else:
+        samples = list(nusc.sample)
+    if args.max_samples is not None:
+        samples = samples[:args.max_samples]
+
+    print("Generating observed BEV GT with one LiDAR sweep...")
     print(f"Grid: x={args.x_bound}, y={args.y_bound}")
     print(f"Output: {args.output_dir}")
 
-    for sample in tqdm(nusc.sample, desc="Generating GT"):
+    generated_stats = []
+    for sample in tqdm(samples, desc="Generating GT"):
         token = sample["token"]
-        out_path = os.path.join(args.output_dir, f"{token}.npy")
+        out_path = os.path.join(args.output_dir, f"{token}.npz")
 
-        if os.path.exists(out_path):
+        if os.path.exists(out_path) and not args.overwrite:
             continue
 
-        # Aggregate LiDAR sweeps
-        points = aggregate_lidar_sweeps(nusc, sample, num_sweeps=args.num_sweeps)
-
-        # Create occupancy grid
-        grid = create_occupancy_grid(
+        points, sensor_origin = load_keyframe_lidar(nusc, sample)
+        target = create_observed_occupancy(
             points,
             x_bound=tuple(args.x_bound),
             y_bound=tuple(args.y_bound),
+            sensor_origin=tuple(sensor_origin),
+            ground_config=ground_config,
+            raycast_config=raycast_config,
+            sample_token=token,
+            num_sweeps=1,
         )
+        save_occupancy_target(out_path, target)
+        generated_stats.append(target.statistics)
 
-        # Save
-        np.save(out_path, grid)
-
-    print(f"Done! Generated {len(nusc.sample)} ground truth grids.")
-
-    # Print statistics
-    grids = []
-    for f in os.listdir(args.output_dir):
-        if f.endswith(".npy"):
-            grids.append(np.load(os.path.join(args.output_dir, f)))
-            if len(grids) >= 100:
-                break
-
-    if grids:
-        occ_rates = [g.mean() for g in grids]
-        print(f"\nGT Statistics (first {len(grids)} samples):")
-        print(f"  Mean occupancy rate: {np.mean(occ_rates):.4f}")
-        print(f"  Min occupancy rate:  {np.min(occ_rates):.4f}")
-        print(f"  Max occupancy rate:  {np.max(occ_rates):.4f}")
+    print(f"Done! Generated {len(generated_stats)} new ground-truth files.")
+    if generated_stats:
+        for key in ("free_percent", "occupied_percent", "unknown_percent"):
+            values = [stats[key] for stats in generated_stats]
+            print(f"  Mean {key}: {np.mean(values):.3f}%")
 
 
 if __name__ == "__main__":

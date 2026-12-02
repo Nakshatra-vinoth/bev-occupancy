@@ -49,8 +49,11 @@ config = dict(
         input_size=(256, 704),       # H, W after resize
         # Augmentation
         # Ground truth
+        # Phase 2 .npz targets: binary occupancy + explicit valid mask.
         gt_dir="data/nuscenes/bev_gt",
-        num_sweeps=10,               # LiDAR sweeps for GT generation
+        # Single-sweep supervision only; multi-sweep dynamic compensation is
+        # not implemented and the generator rejects values other than one.
+        num_sweeps=1,
     ),
 
     # ── Training ───────────────────────────────────────────

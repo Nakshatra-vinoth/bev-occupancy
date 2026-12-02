@@ -14,6 +14,8 @@ import torch
 from torch.utils.data import Dataset
 from PIL import Image
 
+from bevocc.occupancy import load_occupancy_target
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -93,7 +95,8 @@ class NuScenesBEVDataset(Dataset):
         "CAM_BACK_LEFT", "CAM_BACK", "CAM_BACK_RIGHT",
     ]
 
-    def __init__(self, nusc, split="train", config=None, expected_bev_shape=None):
+    def __init__(self, nusc, split="train", config=None, expected_bev_shape=None,
+                 expected_grid_bounds=None):
         """
         Args:
             nusc: NuScenes instance
@@ -106,6 +109,7 @@ class NuScenesBEVDataset(Dataset):
         self.gt_dir = self.config.get("gt_dir", "data/nuscenes/bev_gt")
         self.cameras = tuple(self.config.get("cameras", self.CAMERAS))
         self.expected_bev_shape = expected_bev_shape
+        self.expected_grid_bounds = expected_grid_bounds
 
         if create_splits_scenes is None:
             raise RuntimeError(
@@ -223,8 +227,8 @@ class NuScenesBEVDataset(Dataset):
         intrinsics = torch.stack(intrinsics_list)  # (N, 3, 3)
         extrinsics = torch.stack(extrinsics_list)  # (N, 4, 4)
 
-        # Load BEV ground truth
-        bev_gt = self._load_bev_gt(sample_token)
+        # Load binary occupancy plus explicit observation validity.
+        bev_gt, bev_valid_mask, bev_labels, gt_metadata = self._load_bev_gt(sample_token)
 
         # Ego motion maps previous-ego coordinates into current-ego coordinates.
         ego_motion = self._get_ego_motion(sample)
@@ -234,6 +238,9 @@ class NuScenesBEVDataset(Dataset):
             "intrinsics": intrinsics,      # (N, 3, 3)
             "extrinsics": extrinsics,      # (N, 4, 4)
             "bev_gt": bev_gt,              # (H_bev, W_bev)
+            "bev_valid_mask": bev_valid_mask,  # (H_bev, W_bev)
+            "bev_labels": bev_labels,      # UNKNOWN/FREE/OCCUPIED semantic grid
+            "gt_metadata": gt_metadata,
             "ego_motion": ego_motion,      # (4, 4)
             "sample_token": sample_token,
             "scene_token": sample["scene_token"],
@@ -242,27 +249,46 @@ class NuScenesBEVDataset(Dataset):
 
     def _load_bev_gt(self, sample_token):
         """Load and validate one ground-truth grid without silent substitution."""
-        gt_path = os.path.join(self.gt_dir, f"{sample_token}.npy")
+        gt_path = os.path.join(self.gt_dir, f"{sample_token}.npz")
         if not os.path.isfile(gt_path):
+            legacy_path = os.path.join(self.gt_dir, f"{sample_token}.npy")
+            if os.path.isfile(legacy_path):
+                raise ValueError(
+                    f"Legacy return-only target found at {legacy_path}. It has no observation "
+                    "mask and cannot be used for Phase 2; regenerate it with scripts/generate_gt.py."
+                )
             raise FileNotFoundError(
                 f"Missing BEV ground truth for sample {sample_token}: {gt_path}. "
                 "Refusing to substitute an all-free target."
             )
-        gt_array = np.load(gt_path, allow_pickle=False)
-        if gt_array.ndim != 2:
-            raise ValueError(f"BEV ground truth must be 2D, got {gt_array.shape} at {gt_path}.")
-        if gt_array.size == 0:
-            raise ValueError(f"BEV ground truth is empty: {gt_path}")
-        if self.expected_bev_shape is not None and tuple(gt_array.shape) != tuple(self.expected_bev_shape):
+        target = load_occupancy_target(gt_path, expected_token=sample_token)
+        if target.occupancy.ndim != 2 or target.occupancy.size == 0:
+            raise ValueError(f"BEV ground truth must be a non-empty 2D grid: {gt_path}")
+        if (
+            self.expected_bev_shape is not None
+            and tuple(target.occupancy.shape) != tuple(self.expected_bev_shape)
+        ):
             raise ValueError(
-                f"BEV ground-truth shape mismatch at {gt_path}: got {gt_array.shape}, "
+                f"BEV ground-truth shape mismatch at {gt_path}: got {target.occupancy.shape}, "
                 f"expected {self.expected_bev_shape}."
             )
-        if not np.isfinite(gt_array).all():
-            raise ValueError(f"BEV ground truth contains non-finite values: {gt_path}")
-        if gt_array.min() < 0 or gt_array.max() > 1:
-            raise ValueError(f"BEV ground truth must be within [0, 1]: {gt_path}")
-        return torch.from_numpy(gt_array).float()
+        if self.expected_grid_bounds is not None:
+            expected_x, expected_y = self.expected_grid_bounds
+            stored_grid = target.metadata["grid"]
+            if not np.allclose(stored_grid["x_bound"], expected_x) or not np.allclose(
+                stored_grid["y_bound"], expected_y
+            ):
+                raise ValueError(
+                    f"BEV ground-truth bounds mismatch at {gt_path}: stored "
+                    f"x={stored_grid['x_bound']}, y={stored_grid['y_bound']}; expected "
+                    f"x={list(expected_x)}, y={list(expected_y)}."
+                )
+        return (
+            torch.from_numpy(target.occupancy).float(),
+            torch.from_numpy(target.valid_mask).float(),
+            torch.from_numpy(target.labels).long(),
+            target.metadata,
+        )
 
     def _get_transform(self, translation, rotation):
         """Create 4x4 transformation matrix from translation + quaternion."""
@@ -306,6 +332,9 @@ def collate_fn(batch):
         "intrinsics": torch.stack([b["intrinsics"] for b in batch]),
         "extrinsics": torch.stack([b["extrinsics"] for b in batch]),
         "bev_gt": torch.stack([b["bev_gt"] for b in batch]),
+        "bev_valid_mask": torch.stack([b["bev_valid_mask"] for b in batch]),
+        "bev_labels": torch.stack([b["bev_labels"] for b in batch]),
+        "gt_metadata": [b["gt_metadata"] for b in batch],
         "ego_motion": torch.stack([b["ego_motion"] for b in batch]),
         "sample_tokens": [b["sample_token"] for b in batch],
         "scene_tokens": [b["scene_token"] for b in batch],

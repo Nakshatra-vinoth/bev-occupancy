@@ -78,6 +78,7 @@ def visualize_bev(pred_prob, gt=None, save_path=None, title="BEV Occupancy",
     # Custom colormap: blue (free) → yellow → red (occupied)
     colors = ["#1a1a2e", "#16213e", "#0f3460", "#e94560", "#ff6b6b"]
     cmap = LinearSegmentedColormap.from_list("occ", colors)
+    cmap.set_bad(color="#555555")  # UNKNOWN / unobserved target cells.
 
     # Prediction
     ax = axes[0]
@@ -144,6 +145,7 @@ def visualize_full(images, pred_prob, gt=None, save_path=None, camera_names=None
     # Bottom row: BEV prediction and GT
     colors = ["#1a1a2e", "#16213e", "#0f3460", "#e94560", "#ff6b6b"]
     cmap = LinearSegmentedColormap.from_list("occ", colors)
+    cmap.set_bad(color="#555555")
 
     ax = fig.add_subplot(3, 3, 7)
     ax.imshow(pred_prob, cmap=cmap, vmin=0, vmax=1, origin="lower")
@@ -209,6 +211,7 @@ def main():
     val_dataset = NuScenesBEVDataset(
         nusc, split=data_cfg["val_split"], config=data_cfg,
         expected_bev_shape=bev_grid_shape(cfg),
+        expected_grid_bounds=(cfg["model"]["bev_x_bound"], cfg["model"]["bev_y_bound"]),
     )
 
     # Select samples
@@ -260,7 +263,11 @@ def main():
         token = sample["sample_token"]
 
         pred_prob = torch.sigmoid(output["predictions"][0]).squeeze().cpu().numpy()
-        gt = sample["bev_gt"].numpy()
+        gt = np.where(
+            sample["bev_valid_mask"].numpy().astype(bool),
+            sample["bev_gt"].numpy(),
+            np.nan,
+        )
 
         # Unnormalize images for display
         mean = np.array([0.485, 0.456, 0.406])

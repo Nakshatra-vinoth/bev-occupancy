@@ -65,6 +65,7 @@ def main():
     val_dataset = NuScenesBEVDataset(
         nusc, split=data_cfg["val_split"], config=data_cfg,
         expected_bev_shape=bev_grid_shape(cfg),
+        expected_grid_bounds=(cfg["model"]["bev_x_bound"], cfg["model"]["bev_y_bound"]),
     )
     val_loader = DataLoader(
         val_dataset, batch_size=args.batch_size,
@@ -94,6 +95,7 @@ def main():
             extrinsics = batch["extrinsics"].to(device)
             ego_motion = batch["ego_motion"].to(device)
             bev_gt = batch["bev_gt"].to(device)
+            bev_valid_mask = batch["bev_valid_mask"].to(device)
 
             model_input = {
                 "images": images,
@@ -122,7 +124,7 @@ def main():
 
             # Compute metrics
             pred_prob = torch.sigmoid(output["predictions"][0].squeeze(1))
-            metrics.update(pred_prob, bev_gt)
+            metrics.update(pred_prob, bev_gt, bev_valid_mask)
 
     # Print results
     fps = num_frames / max(total_time, 1e-6)

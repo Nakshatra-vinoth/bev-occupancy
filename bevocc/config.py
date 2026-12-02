@@ -64,12 +64,17 @@ def validate_config(config: Any) -> dict[str, Any]:
     ):
         raise ConfigError("config.model.bev_encoder_channels must contain three positive integers.")
     if model["occupancy_classes"] != 1:
-        raise ConfigError("Phase 0 supports binary occupancy only (occupancy_classes=1).")
+        raise ConfigError(
+            "The model uses one occupancy logit; Phase 2 represents UNKNOWN with a valid mask."
+        )
     if not isinstance(model.get("backbone_pretrained", False), bool):
         raise ConfigError("config.model.backbone_pretrained must be true or false.")
 
     data = config["data"]
-    for key in ("dataroot", "version", "train_split", "val_split", "cameras", "input_size", "gt_dir"):
+    for key in (
+        "dataroot", "version", "train_split", "val_split", "cameras",
+        "input_size", "gt_dir", "num_sweeps",
+    ):
         _require(data, key, "config.data")
     if not data["cameras"]:
         raise ConfigError("config.data.cameras must contain at least one camera name.")
@@ -77,6 +82,11 @@ def validate_config(config: Any) -> dict[str, Any]:
         raise ConfigError("config.data.input_size must be (height, width).")
     if any(not isinstance(v, int) or v <= 0 for v in data["input_size"]):
         raise ConfigError("config.data.input_size dimensions must be positive integers.")
+    if data["num_sweeps"] != 1:
+        raise ConfigError(
+            "Phase 2 supervision requires config.data.num_sweeps=1; dynamic-object "
+            "compensation for multi-sweep labels is not implemented."
+        )
 
     training = config["training"]
     for key in (

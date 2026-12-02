@@ -35,6 +35,12 @@ class ConfigTests(unittest.TestCase):
         temporal["training"]["batch_size"] = 1
         self.assertTrue(validate_config(temporal)["model"]["use_temporal"])
 
+    def test_multisweep_supervision_is_rejected(self):
+        broken = copy.deepcopy(self.config)
+        broken["data"]["num_sweeps"] = 2
+        with self.assertRaisesRegex(ConfigError, "dynamic-object compensation"):
+            validate_config(broken)
+
 
 if __name__ == "__main__":
     unittest.main()

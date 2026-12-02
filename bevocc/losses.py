@@ -2,9 +2,8 @@
 """
 Custom loss functions for BEV occupancy prediction.
 
-Key innovation: Distance-weighted BCE loss that penalizes errors
-closer to the ego-vehicle more heavily, directly aligned with
-the competition evaluation metric.
+Distance-weighted BCE loss that emphasizes errors closer to the ego vehicle.
+This is a configurable research heuristic, not a claimed benchmark standard.
 """
 
 import torch
@@ -21,8 +20,7 @@ class DistanceWeightedBCELoss(nn.Module):
     Errors at close range (safety-critical) are penalized more than
     errors far away. Weight = 1 / (distance ^ alpha).
     
-    This directly optimizes the "Distance-weighted Error" metric
-    specified in the problem statement.
+    UNKNOWN cells are excluded with an explicit validity mask.
     """
 
     def __init__(self, x_bound=(-50.0, 50.0, 0.5),
@@ -50,16 +48,25 @@ class DistanceWeightedBCELoss(nn.Module):
         # Register as buffer (moves with model to GPU, not a parameter)
         self.register_buffer("weight_map", weight_map.unsqueeze(0).unsqueeze(0))
 
-    def forward(self, pred_logits, target):
+    def forward(self, pred_logits, target, valid_mask):
         """
         Args:
             pred_logits: (B, 1, H, W) raw logits
             target: (B, 1, H, W) binary ground truth
+            valid_mask: (B, 1, H, W); UNKNOWN cells are exactly zero
         Returns:
             loss: scalar
         """
         # Apply pos_weight for class imbalance
-        pos_weight = torch.tensor([self.pos_weight], device=pred_logits.device)
+        if valid_mask is None:
+            raise ValueError("valid_mask is required; UNKNOWN cells must not become free negatives.")
+        if target.shape != pred_logits.shape or valid_mask.shape != pred_logits.shape:
+            raise ValueError(
+                "pred_logits, target and valid_mask must have identical [B,1,H,W] shapes."
+            )
+        pos_weight = torch.tensor(
+            [self.pos_weight], device=pred_logits.device, dtype=pred_logits.dtype
+        )
 
         # Per-pixel BCE
         bce = F.binary_cross_entropy_with_logits(
@@ -69,7 +76,7 @@ class DistanceWeightedBCELoss(nn.Module):
         )  # (B, 1, H, W)
 
         # Apply distance weighting
-        weight = self.weight_map.to(pred_logits.device)
+        weight = self.weight_map.to(device=pred_logits.device, dtype=pred_logits.dtype)
 
         # Handle case where pred and weight sizes differ (multi-scale)
         if bce.shape[-2:] != weight.shape[-2:]:
@@ -78,9 +85,12 @@ class DistanceWeightedBCELoss(nn.Module):
                 mode="bilinear", align_corners=True
             )
 
-        weighted_bce = bce * weight
-
-        return weighted_bce.mean()
+        mask = valid_mask.to(device=pred_logits.device, dtype=pred_logits.dtype)
+        weighted_mask = weight * mask
+        denominator = weighted_mask.sum()
+        if denominator.item() == 0:
+            return pred_logits.sum() * 0.0
+        return (bce * weighted_mask).sum() / denominator
 
 
 class MultiScaleLoss(nn.Module):
@@ -104,12 +114,13 @@ class MultiScaleLoss(nn.Module):
             alpha=alpha, pos_weight=pos_weight,
         )
 
-    def forward(self, predictions, target):
+    def forward(self, predictions, target, valid_mask):
         """
         Args:
             predictions: list of (B, 1, H, W) logits at different scales
                         (all already upsampled to target size by OccupancyHead)
             target: (B, 1, H, W) binary ground truth
+            valid_mask: (B, 1, H, W) observed-cell mask
         Returns:
             total_loss: scalar
             loss_dict: dict of individual scale losses
@@ -118,7 +129,7 @@ class MultiScaleLoss(nn.Module):
         loss_dict = {}
 
         for i, (pred, w) in enumerate(zip(predictions, self.scale_weights)):
-            scale_loss = self.loss_fn(pred, target)
+            scale_loss = self.loss_fn(pred, target, valid_mask)
             total_loss = total_loss + w * scale_loss
             loss_dict[f"loss_scale_{i}"] = scale_loss.item()
 

@@ -40,6 +40,8 @@ class OccupancyMetrics:
         self.fn = 0
         self.total_weighted_error = 0.0
         self.total_weight = 0.0
+        self.correct = 0
+        self.observed_cells = 0
         self.n_samples = 0
 
         # Per-distance-bin accumulators
@@ -47,18 +49,25 @@ class OccupancyMetrics:
         self.bin_fp = {b: 0 for b in range(len(self.distance_bins) - 1)}
         self.bin_fn = {b: 0 for b in range(len(self.distance_bins) - 1)}
 
-    def update(self, pred_prob, target):
+    def update(self, pred_prob, target, valid_mask):
         """
         Update metrics with a batch of predictions.
         
         Args:
             pred_prob: (B, H, W) predicted occupancy probability [0, 1]
             target: (B, H, W) binary ground truth {0, 1}
+            valid_mask: (B, H, W); UNKNOWN cells are excluded from all metrics
         """
+        if valid_mask is None:
+            raise ValueError("valid_mask is required; UNKNOWN cells must be excluded.")
         if isinstance(pred_prob, torch.Tensor):
             pred_prob = pred_prob.detach().cpu().numpy()
         if isinstance(target, torch.Tensor):
             target = target.detach().cpu().numpy()
+        if isinstance(valid_mask, torch.Tensor):
+            valid_mask = valid_mask.detach().cpu().numpy()
+        if pred_prob.shape != target.shape or pred_prob.shape != valid_mask.shape:
+            raise ValueError("pred_prob, target and valid_mask must have identical [B,H,W] shapes.")
 
         pred_binary = (pred_prob > self.threshold).astype(np.float32)
 
@@ -66,24 +75,31 @@ class OccupancyMetrics:
         for b in range(B):
             p = pred_binary[b]
             t = target[b]
+            valid = valid_mask[b].astype(bool)
 
             # Global IoU components
-            self.tp += np.sum((p == 1) & (t == 1))
-            self.fp += np.sum((p == 1) & (t == 0))
-            self.fn += np.sum((p == 0) & (t == 1))
+            self.tp += np.sum(valid & (p == 1) & (t == 1))
+            self.fp += np.sum(valid & (p == 1) & (t == 0))
+            self.fn += np.sum(valid & (p == 0) & (t == 1))
+            self.correct += np.sum(valid & (p == t))
+            self.observed_cells += np.sum(valid)
 
             # Distance-weighted error
             error = np.abs(p - t)
             dist = np.maximum(self.distance_map, 1.0)
             weight = 1.0 / dist
-            self.total_weighted_error += np.sum(error * weight)
-            self.total_weight += np.sum(weight)
+            self.total_weighted_error += np.sum(error * weight * valid)
+            self.total_weight += np.sum(weight * valid)
 
             # Per-distance-bin IoU
             for i in range(len(self.distance_bins) - 1):
                 d_min = self.distance_bins[i]
                 d_max = self.distance_bins[i + 1]
-                mask = (self.distance_map >= d_min) & (self.distance_map < d_max)
+                mask = (
+                    valid
+                    & (self.distance_map >= d_min)
+                    & (self.distance_map < d_max)
+                )
 
                 p_bin = p[mask]
                 t_bin = t[mask]
@@ -113,6 +129,8 @@ class OccupancyMetrics:
         # Precision & Recall
         results["precision"] = self.tp / max(self.tp + self.fp, 1)
         results["recall"] = self.tp / max(self.tp + self.fn, 1)
+        results["accuracy"] = self.correct / max(self.observed_cells, 1)
+        results["observed_cells"] = int(self.observed_cells)
 
         # Per-distance-bin IoU
         for i in range(len(self.distance_bins) - 1):
@@ -138,6 +156,8 @@ class OccupancyMetrics:
             f"  Distance-Weighted Error: {results['distance_weighted_error']:.4f}",
             f"  Precision:               {results['precision']:.4f}",
             f"  Recall:                  {results['recall']:.4f}",
+            f"  Observed-cell Accuracy:  {results['accuracy']:.4f}",
+            f"  Observed cells:          {results['observed_cells']}",
             "-" * 50,
             "  Per-Distance IoU:",
         ]

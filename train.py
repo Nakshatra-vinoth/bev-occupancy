@@ -75,10 +75,13 @@ def build_scheduler(optimizer, cfg, steps_per_epoch):
 
 
 def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
-                    scaler, device, epoch, cfg, writer=None):
+                    scaler, device, epoch, cfg, model_cfg, writer=None):
     """Train for one epoch."""
     model.train()
-    metrics = OccupancyMetrics()
+    metrics = OccupancyMetrics(
+        x_bound=tuple(model_cfg["bev_x_bound"]),
+        y_bound=tuple(model_cfg["bev_y_bound"]),
+    )
 
     accum_steps = cfg["accumulation_steps"]
     total_loss = 0.0
@@ -92,6 +95,7 @@ def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
         intrinsics = batch["intrinsics"].to(device)
         extrinsics = batch["extrinsics"].to(device)
         bev_gt = batch["bev_gt"].to(device)
+        bev_valid_mask = batch["bev_valid_mask"].to(device)
         ego_motion = batch["ego_motion"].to(device)
 
         model_input = {
@@ -113,7 +117,8 @@ def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
             
             # Target shape: (B, 1, H, W)
             target = bev_gt.unsqueeze(1)
-            loss, loss_dict = criterion(output["predictions"], target)
+            valid_mask = bev_valid_mask.unsqueeze(1)
+            loss, loss_dict = criterion(output["predictions"], target, valid_mask)
             loss = loss / accum_steps
 
         # Backward
@@ -137,7 +142,7 @@ def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
 
         with torch.no_grad():
             pred_prob = torch.sigmoid(output["predictions"][0].squeeze(1))
-            metrics.update(pred_prob, bev_gt)
+            metrics.update(pred_prob, bev_gt, bev_valid_mask)
 
         # Logging
         if batch_idx % 50 == 0:
@@ -176,10 +181,13 @@ def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
 
 
 @torch.no_grad()
-def validate(model, dataloader, criterion, device, cfg):
+def validate(model, dataloader, criterion, device, cfg, model_cfg):
     """Validate the model."""
     model.eval()
-    metrics = OccupancyMetrics()
+    metrics = OccupancyMetrics(
+        x_bound=tuple(model_cfg["bev_x_bound"]),
+        y_bound=tuple(model_cfg["bev_y_bound"]),
+    )
     total_loss = 0.0
     num_batches = 0
     sequence_state = TemporalSequenceState()
@@ -189,6 +197,7 @@ def validate(model, dataloader, criterion, device, cfg):
         intrinsics = batch["intrinsics"].to(device)
         extrinsics = batch["extrinsics"].to(device)
         bev_gt = batch["bev_gt"].to(device)
+        bev_valid_mask = batch["bev_valid_mask"].to(device)
         ego_motion = batch["ego_motion"].to(device)
 
         model_input = {
@@ -207,7 +216,8 @@ def validate(model, dataloader, criterion, device, cfg):
         with torch.amp.autocast("cuda", enabled=amp_enabled):
             output = model(model_input, prev_hidden=prev_hidden)
             target = bev_gt.unsqueeze(1)
-            loss, loss_dict = criterion(output["predictions"], target)
+            valid_mask = bev_valid_mask.unsqueeze(1)
+            loss, loss_dict = criterion(output["predictions"], target, valid_mask)
         if model.use_temporal:
             sequence_state.update(output["hidden"])
 
@@ -215,7 +225,7 @@ def validate(model, dataloader, criterion, device, cfg):
         num_batches += 1
 
         pred_prob = torch.sigmoid(output["predictions"][0].squeeze(1))
-        metrics.update(pred_prob, bev_gt)
+        metrics.update(pred_prob, bev_gt, bev_valid_mask)
 
     avg_loss = total_loss / max(num_batches, 1)
     results = metrics.compute()
@@ -266,10 +276,12 @@ def main():
     train_dataset = NuScenesBEVDataset(
         nusc, split=data_cfg["train_split"], config=data_cfg,
         expected_bev_shape=expected_shape,
+        expected_grid_bounds=(model_cfg["bev_x_bound"], model_cfg["bev_y_bound"]),
     )
     val_dataset = NuScenesBEVDataset(
         nusc, split=data_cfg["val_split"], config=data_cfg,
         expected_bev_shape=expected_shape,
+        expected_grid_bounds=(model_cfg["bev_x_bound"], model_cfg["bev_y_bound"]),
     )
 
     train_loader = DataLoader(
@@ -336,12 +348,12 @@ def main():
         # Train
         train_loss, train_metrics = train_one_epoch(
             model, train_loader, criterion, optimizer, scheduler,
-            scaler, device, epoch, train_cfg, writer
+            scaler, device, epoch, train_cfg, model_cfg, writer
         )
 
         # Validate
         val_loss, val_metrics = validate(
-            model, val_loader, criterion, device, train_cfg
+            model, val_loader, criterion, device, train_cfg, model_cfg
         )
 
         elapsed = time.time() - t0

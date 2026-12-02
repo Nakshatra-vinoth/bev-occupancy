@@ -193,7 +193,7 @@ def test_losses():
     ]
     target = (torch.rand(B, 1, H, W) > 0.8).float()
 
-    loss, loss_dict = criterion(preds, target)
+    loss, loss_dict = criterion(preds, target, torch.ones_like(target))
     print(f"  Total loss:  {loss.item():.4f}")
     for k, v in loss_dict.items():
         print(f"  {k}: {v:.4f}")
@@ -227,7 +227,7 @@ def test_metrics():
     # Perfect prediction
     pred = torch.ones(4, 200, 200) * 0.9
     target = torch.ones(4, 200, 200)
-    metrics.update(pred, target)
+    metrics.update(pred, target, torch.ones_like(target))
     results = metrics.compute()
     print(f"  Perfect match IoU: {results['occupancy_iou']:.4f}")
     assert results["occupancy_iou"] > 0.99
@@ -236,7 +236,7 @@ def test_metrics():
     metrics.reset()
     pred = torch.rand(4, 200, 200)
     target = (torch.rand(4, 200, 200) > 0.8).float()
-    metrics.update(pred, target)
+    metrics.update(pred, target, torch.ones_like(target))
     results = metrics.compute()
     print(f"  Random pred IoU:   {results['occupancy_iou']:.4f}")
     print(f"  Random pred DWE:   {results['distance_weighted_error']:.4f}")
@@ -312,7 +312,7 @@ def test_full_model():
     target = torch.zeros(B, 1, 200, 200)
     from bevocc.losses import MultiScaleLoss
     criterion = MultiScaleLoss()
-    loss, _ = criterion(output["predictions"], target)
+    loss, _ = criterion(output["predictions"], target, torch.ones_like(target))
     loss.backward()
     print(f"  Loss:         {loss.item():.4f}")
     print(f"  Gradient check: OK (backward completed)")

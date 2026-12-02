@@ -36,7 +36,7 @@ def synthetic_config(use_temporal=False):
         "data": {
             "dataroot": "unused", "version": "synthetic", "train_split": "train",
             "val_split": "val", "cameras": ["SYNTHETIC_FRONT", "SYNTHETIC_REAR"],
-            "input_size": (64, 128), "gt_dir": "unused",
+            "input_size": (64, 128), "gt_dir": "unused", "num_sweeps": 1,
         },
         "training": {
             "epochs": 1, "batch_size": 1, "num_workers": 0, "optimizer": "adamw",
