@@ -11,6 +11,8 @@ Metrics:
 import torch
 import numpy as np
 
+from bevocc.geometry import BEVGrid
+
 
 class OccupancyMetrics:
     """Compute and accumulate occupancy evaluation metrics."""
@@ -25,20 +27,8 @@ class OccupancyMetrics:
         self.y_bound = y_bound
 
         # Precompute distance map
-        nx = int((x_bound[1] - x_bound[0]) / x_bound[2])
-        ny = int((y_bound[1] - y_bound[0]) / y_bound[2])
-
-        xs = np.linspace(
-            x_bound[0] + x_bound[2] / 2,
-            x_bound[1] - x_bound[2] / 2,
-            nx
-        )
-        ys = np.linspace(
-            y_bound[0] + y_bound[2] / 2,
-            y_bound[1] - y_bound[2] / 2,
-            ny
-        )
-        grid_y, grid_x = np.meshgrid(ys, xs, indexing="ij")
+        grid_y_t, grid_x_t = BEVGrid(tuple(x_bound), tuple(y_bound)).centers()
+        grid_y, grid_x = grid_y_t.numpy(), grid_x_t.numpy()
         self.distance_map = np.sqrt(grid_x ** 2 + grid_y ** 2)
 
         self.reset()

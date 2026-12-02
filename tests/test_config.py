@@ -27,11 +27,13 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "exactly divisible"):
             validate_config(broken)
 
-    def test_unverified_temporal_mode_is_rejected(self):
-        broken = copy.deepcopy(self.config)
-        broken["model"]["use_temporal"] = True
-        with self.assertRaisesRegex(ConfigError, "disabled during Phase 0"):
-            validate_config(broken)
+    def test_temporal_mode_requires_single_sequence_stream(self):
+        temporal = copy.deepcopy(self.config)
+        temporal["model"]["use_temporal"] = True
+        with self.assertRaisesRegex(ConfigError, "batch_size=1"):
+            validate_config(temporal)
+        temporal["training"]["batch_size"] = 1
+        self.assertTrue(validate_config(temporal)["model"]["use_temporal"])
 
 
 if __name__ == "__main__":

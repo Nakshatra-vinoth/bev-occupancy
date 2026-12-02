@@ -3,14 +3,15 @@
 Temporal BEV Fusion Module.
 
 Warps the previous timestep's BEV features using ego-motion,
-then fuses with current BEV features using a ConvGRU.
-This improves occupancy prediction in occluded regions
-and provides temporal consistency.
+then fuses with current BEV features using a ConvGRU. Phase 1 verifies the
+mathematics synthetically; real-dataset benefit is not yet established.
 """
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from bevocc.geometry import BEVGrid
 
 
 class ConvGRUCell(nn.Module):
@@ -77,11 +78,14 @@ class TemporalFusion(nn.Module):
         self.x_bound = x_bound
         self.y_bound = y_bound
 
-        self.nx = int((x_bound[1] - x_bound[0]) / x_bound[2])
-        self.ny = int((y_bound[1] - y_bound[0]) / y_bound[2])
+        self.grid = BEVGrid(tuple(x_bound), tuple(y_bound))
+        self.nx = self.grid.nx
+        self.ny = self.grid.ny
 
         # ConvGRU for temporal fusion
-        self.gru = ConvGRUCell(bev_dim, hidden_dim)
+        # The projected current feature and recurrent state both have
+        # ``hidden_dim`` channels.
+        self.gru = ConvGRUCell(hidden_dim, hidden_dim)
 
         # Project input BEV features to match hidden dim if needed
         if bev_dim != hidden_dim:
@@ -103,20 +107,17 @@ class TemporalFusion(nn.Module):
         """
         B, C, H, W = bev_feat.shape
         device = bev_feat.device
+        dtype = bev_feat.dtype
+        if (H, W) != self.grid.shape:
+            raise ValueError(
+                f"BEV feature shape {(H, W)} does not match configured [y,x] grid {self.grid.shape}."
+            )
+        if ego_motion.shape != (B, 4, 4):
+            raise ValueError(f"ego_motion must have shape {(B, 4, 4)}, got {tuple(ego_motion.shape)}")
+        ego_motion = ego_motion.to(device=device, dtype=dtype)
 
-        # Create grid of BEV coordinates
-        # Each pixel (i, j) corresponds to a real-world (x, y) position
-        xs = torch.linspace(
-            self.x_bound[0] + self.x_bound[2] / 2,
-            self.x_bound[1] - self.x_bound[2] / 2,
-            self.nx, device=device
-        )
-        ys = torch.linspace(
-            self.y_bound[0] + self.y_bound[2] / 2,
-            self.y_bound[1] - self.y_bound[2] / 2,
-            self.ny, device=device
-        )
-        grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+        # Output/current cell centers. Tensor rows are y; columns are x.
+        grid_y, grid_x = self.grid.centers(device=device, dtype=dtype)
 
         # Create homogeneous coordinates (x, y, 0, 1) for ground plane
         ones = torch.ones_like(grid_x)
@@ -127,16 +128,15 @@ class TemporalFusion(nn.Module):
         # Apply inverse ego-motion to find where each current pixel
         # was in the previous frame
         # curr_point = T @ prev_point  →  prev_point = T_inv @ curr_point
-        ego_inv = torch.inverse(ego_motion)  # (B, 4, 4)
+        ego_inv = torch.linalg.inv(ego_motion)  # (B, 4, 4)
         prev_coords = torch.einsum("bij,pj->bpi", ego_inv, coords)  # (B, H*W, 4)
 
         # Convert back to grid indices (normalized to [-1, 1] for grid_sample)
         prev_x = prev_coords[..., 0]  # (B, H*W)
         prev_y = prev_coords[..., 1]
 
-        # Normalize to [-1, 1]
-        norm_x = (prev_x - self.x_bound[0]) / (self.x_bound[1] - self.x_bound[0]) * 2 - 1
-        norm_y = (prev_y - self.y_bound[0]) / (self.y_bound[1] - self.y_bound[0]) * 2 - 1
+        # Exact cell-center normalization for align_corners=False.
+        norm_x, norm_y = self.grid.normalize(prev_x, prev_y)
 
         # Create sampling grid
         grid = torch.stack([norm_x, norm_y], dim=-1)  # (B, H*W, 2)
@@ -145,7 +145,7 @@ class TemporalFusion(nn.Module):
         # Warp using bilinear interpolation
         warped = F.grid_sample(
             bev_feat, grid, mode="bilinear", padding_mode="zeros",
-            align_corners=True
+            align_corners=False
         )
 
         return warped
@@ -162,9 +162,6 @@ class TemporalFusion(nn.Module):
         Returns:
             fused: (B, C_h, H, W) temporally fused BEV features
         """
-        B = current_bev.shape[0]
-        device = current_bev.device
-
         current_proj = self.input_proj(current_bev)
 
         if prev_hidden is None or ego_motion is None:
@@ -178,3 +175,33 @@ class TemporalFusion(nn.Module):
         fused = self.gru(current_proj, warped_hidden)
 
         return fused
+
+
+class TemporalSequenceState:
+    """Detached recurrent state with explicit scene-boundary handling.
+
+    Phase 1 intentionally supports batch size one for stateful sequences. This
+    avoids mixing unrelated scenes or requiring a separate hidden state for
+    every batch slot.
+    """
+
+    def __init__(self):
+        self.hidden = None
+        self.scene_token = None
+
+    def reset(self):
+        self.hidden = None
+        self.scene_token = None
+
+    def previous(self, scene_tokens, is_first_frame):
+        if len(scene_tokens) != 1 or len(is_first_frame) != 1:
+            raise ValueError("Temporal sequence state currently requires batch_size=1.")
+        scene_token = scene_tokens[0]
+        first = bool(is_first_frame[0])
+        if first or scene_token != self.scene_token:
+            self.hidden = None
+        self.scene_token = scene_token
+        return self.hidden
+
+    def update(self, hidden):
+        self.hidden = hidden.detach()

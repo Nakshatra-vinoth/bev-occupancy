@@ -125,12 +125,12 @@ class BEVOcc(nn.Module):
                 - intrinsics: (B, N, 3, 3) camera intrinsics
                 - extrinsics: (B, N, 4, 4) camera-to-ego transforms
                 - ego_motion: (B, 4, 4) prev→curr ego transform (optional)
-            prev_hidden: (B, C, nx, ny) previous temporal hidden state
+            prev_hidden: (B, C, ny, nx) previous temporal hidden state
         
         Returns:
             output: dict with keys:
                 - predictions: list of occupancy logits per scale
-                - hidden: current hidden state for temporal fusion
+                - hidden: current hidden state for temporal fusion, ``[B,C,ny,nx]``
                 - depth: predicted depth distributions
         """
         images = batch["images"]
@@ -146,7 +146,7 @@ class BEVOcc(nn.Module):
             feats, depth_dist, context,
             intrinsics, extrinsics,
             img_h, img_w,
-        )  # (B, C, nx, ny)
+        )  # (B, C, ny, nx)
 
         # 4. Temporal fusion
         if self.use_temporal:
@@ -159,10 +159,10 @@ class BEVOcc(nn.Module):
         multi_scale, fused = self.bev_encoder(hidden)
 
         # 6. Occupancy prediction (all scales upsampled to full res)
-        predictions = self.occ_head(multi_scale, target_size=(self.nx, self.ny))
+        predictions = self.occ_head(multi_scale, target_size=(self.ny, self.nx))
 
         return {
-            "predictions": predictions,  # list of (B, 1, nx, ny) logits
+            "predictions": predictions,  # list of (B, 1, ny, nx) logits
             "hidden": hidden.detach(),   # for next timestep
             "depth": depth_dist,         # for depth supervision if needed
         }
@@ -173,15 +173,15 @@ class BEVOcc(nn.Module):
         Inference: returns binary occupancy grid.
         
         Returns:
-            occ_grid: (B, nx, ny) binary occupancy
-            occ_prob: (B, nx, ny) occupancy probability
+            occ_grid: (B, ny, nx) binary occupancy
+            occ_prob: (B, ny, nx) occupancy probability
         """
         self.eval()
         output = self.forward(batch, prev_hidden)
 
         # Use finest scale prediction
-        logits = output["predictions"][0]  # (B, 1, nx, ny)
-        prob = torch.sigmoid(logits).squeeze(1)  # (B, nx, ny)
+        logits = output["predictions"][0]  # (B, 1, ny, nx)
+        prob = torch.sigmoid(logits).squeeze(1)  # (B, ny, nx)
         binary = (prob > threshold).float()
 
         return binary, prob, output["hidden"]

@@ -25,8 +25,9 @@ config = dict(
         # BEV encoder
         bev_encoder_channels=[64, 128, 256],
         # Temporal fusion
-        # Temporal code is retained but disabled until Phase 1 geometry and
-        # sequence-state tests are complete.
+        # Temporal fusion is verified synthetically in Phase 1 but remains
+        # opt-in until real nuScenes sequence validation. Stateful training
+        # requires batch_size=1.
         use_temporal=False,
         temporal_hidden_dim=64,
         # Occupancy head

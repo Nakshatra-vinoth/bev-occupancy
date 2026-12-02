@@ -7,13 +7,14 @@ Lift-Splat, multi-scale BEV encoder, and binary occupancy-head design.
 The repository is being validated incrementally. It is research software, not
 a safety-certified autonomous-driving component.
 
-## Current Phase 0 status
+## Current Phase 1 status
 
-Phase 0 makes the camera-only baseline importable, configurable, testable, and
-reproducible on synthetic CPU data. Temporal code is retained but disabled in
-the default configuration pending coordinate and sequence validation in Phase
-1. No LiDAR input branch, camera-LiDAR fusion, 3D detection, or tracking is
-implemented.
+Phase 0 made the camera-only baseline importable and reproducible. Phase 1
+standardizes BEV tensors as `[batch, channels, y, x]`, corrects camera-to-keyframe
+transforms, verifies stride-16 backbone output, and repairs temporal warping and
+ConvGRU channel handling. Temporal fusion is synthetically verified but remains
+opt-in pending real nuScenes sequence validation. No LiDAR input branch,
+camera-LiDAR fusion, 3D detection, or tracking is implemented.
 
 The historical README reported the following nuScenes validation values:
 
@@ -36,12 +37,14 @@ six camera images
   -> EfficientNet-B4 endpoint features + FPN-style fusion (stride 16)
   -> categorical per-pixel depth and context features
   -> Lift-Splat scatter into a 2D BEV grid
+  -> optional ego-motion-compensated ConvGRU temporal fusion
   -> residual multi-scale BEV encoder
   -> three binary occupancy logits for deep supervision
 ```
 
 The current transform is a 2D pillar splat. It does not implement the formerly
-claimed learned height-aware pooling. See the audit/Phase 1 limitations below.
+claimed learned height-aware pooling. Coordinate mathematics are specified in
+[docs/coordinate-conventions.md](docs/coordinate-conventions.md).
 
 ## Repository layout
 
@@ -63,7 +66,7 @@ inference.py            visualization entry point
 
 Python 3.12 is recommended. Never install the project into system Python.
 
-### CPU-only Phase 0 environment
+### CPU-only verification environment
 
 ```bash
 cd /path/to/bev-occupancy
@@ -96,12 +99,12 @@ python -m pip install --no-deps -e .
 
 The smaller `requirements/*.txt` groups pin direct dependencies and are useful
 when building a CUDA-specific environment; the `lock-*-cpu.txt` files also pin
-the transitive dependency graph used for Phase 0 verification.
+the transitive dependency graph used for CPU verification.
 
 For NVIDIA WSL, first verify that `nvidia-smi` works inside WSL, then select the
 PyTorch CUDA wheel index appropriate for the installed Windows driver from the
 official PyTorch installation matrix. GPU execution was not available during
-Phase 0 and is not claimed as verified.
+Phase 0 or Phase 1 and is not claimed as verified.
 
 Pretrained EfficientNet weights are disabled by default. Set
 `model.backbone_pretrained=True` only when weight download/cache access is
@@ -144,10 +147,12 @@ python inference.py --config configs/bevocc_mini.py \
 These commands require a correctly installed nuScenes environment and generated
 GT. No trained checkpoint is included.
 
-## Known limitations before Phase 1
+## Known limitations after Phase 1
 
-- Camera/GT/BEV axis conventions require formal correction and asymmetric-grid tests.
-- Temporal warping and recurrent channel handling are not validated; temporal is disabled.
+- Geometry and temporal behavior are verified only with synthetic CPU inputs;
+  real nuScenes calibration and sequence behavior remain unvalidated.
+- Temporal training currently supports one ordered stream (`batch_size=1`) and
+  detached hidden state between frames, not full backpropagation through time.
 - Current targets rasterize LiDAR returns and do not represent observed-free versus unknown space.
 - Dynamic objects are not motion-compensated during multi-sweep GT generation.
 - The Lift-Splat implementation explicitly materializes a large feature volume.

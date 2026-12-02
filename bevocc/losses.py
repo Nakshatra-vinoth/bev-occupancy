@@ -11,6 +11,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from bevocc.geometry import BEVGrid
+
 
 class DistanceWeightedBCELoss(nn.Module):
     """
@@ -33,21 +35,7 @@ class DistanceWeightedBCELoss(nn.Module):
         self.min_distance = min_distance
 
         # Precompute distance weight map
-        nx = int((x_bound[1] - x_bound[0]) / x_bound[2])
-        ny = int((y_bound[1] - y_bound[0]) / y_bound[2])
-
-        # Create coordinate grid
-        xs = torch.linspace(
-            x_bound[0] + x_bound[2] / 2,
-            x_bound[1] - x_bound[2] / 2,
-            nx
-        )
-        ys = torch.linspace(
-            y_bound[0] + y_bound[2] / 2,
-            y_bound[1] - y_bound[2] / 2,
-            ny
-        )
-        grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+        grid_y, grid_x = BEVGrid(tuple(x_bound), tuple(y_bound)).centers()
 
         # Distance from ego (origin)
         distance = torch.sqrt(grid_x ** 2 + grid_y ** 2)

@@ -24,7 +24,7 @@ from torch.utils.data import DataLoader
 from bevocc.config import bev_grid_shape, load_config
 from bevocc.data import validate_nuscenes_layout
 from bevocc.logging_utils import configure_logging
-from bevocc.models import BEVOcc
+from bevocc.models import BEVOcc, TemporalSequenceState
 from bevocc.metrics import OccupancyMetrics
 
 LOGGER = logging.getLogger("bevocc.evaluate")
@@ -54,6 +54,8 @@ def main():
     model.load_state_dict(ckpt["model"])
     model.eval()
     LOGGER.info("Loaded checkpoint from epoch %s", ckpt.get("epoch", "unknown"))
+    if model.use_temporal and args.batch_size != 1:
+        raise ValueError("Temporal evaluation requires --batch-size 1 to preserve sequence state.")
 
     # Build dataset
     from nuscenes.nuscenes import NuScenes
@@ -82,6 +84,7 @@ def main():
     # Evaluate
     total_time = 0.0
     num_frames = 0
+    sequence_state = TemporalSequenceState()
 
     LOGGER.info("Running evaluation")
     with torch.no_grad():
@@ -89,20 +92,29 @@ def main():
             images = batch["images"].to(device)
             intrinsics = batch["intrinsics"].to(device)
             extrinsics = batch["extrinsics"].to(device)
+            ego_motion = batch["ego_motion"].to(device)
             bev_gt = batch["bev_gt"].to(device)
 
             model_input = {
                 "images": images,
                 "intrinsics": intrinsics,
                 "extrinsics": extrinsics,
+                "ego_motion": ego_motion,
             }
+            prev_hidden = None
+            if model.use_temporal:
+                prev_hidden = sequence_state.previous(
+                    batch["scene_tokens"], batch["is_first_frame"]
+                )
 
             # Time inference
             torch.cuda.synchronize() if device.type == "cuda" else None
             t0 = time.time()
 
             with torch.amp.autocast("cuda", enabled=device.type == "cuda"):
-                output = model(model_input)
+                output = model(model_input, prev_hidden=prev_hidden)
+            if model.use_temporal:
+                sequence_state.update(output["hidden"])
 
             torch.cuda.synchronize() if device.type == "cuda" else None
             total_time += time.time() - t0

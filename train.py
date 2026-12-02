@@ -29,7 +29,7 @@ from torch.utils.data import DataLoader
 from bevocc.config import bev_grid_shape, load_config
 from bevocc.data import validate_nuscenes_layout
 from bevocc.logging_utils import configure_logging
-from bevocc.models import BEVOcc
+from bevocc.models import BEVOcc, TemporalSequenceState
 from bevocc.losses import MultiScaleLoss
 from bevocc.metrics import OccupancyMetrics
 
@@ -84,6 +84,7 @@ def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
     total_loss = 0.0
     num_batches = 0
     optimizer.zero_grad()
+    sequence_state = TemporalSequenceState()
 
     for batch_idx, batch in enumerate(dataloader):
         # Move to device
@@ -99,11 +100,16 @@ def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
             "extrinsics": extrinsics,
             "ego_motion": ego_motion,
         }
+        prev_hidden = None
+        if model.use_temporal:
+            prev_hidden = sequence_state.previous(
+                batch["scene_tokens"], batch["is_first_frame"]
+            )
 
         # Forward pass with mixed precision
         amp_enabled = cfg.get("use_amp", True) and device.type == "cuda"
         with torch.amp.autocast("cuda", enabled=amp_enabled):
-            output = model(model_input, prev_hidden=None)  # No temporal in training for simplicity
+            output = model(model_input, prev_hidden=prev_hidden)
             
             # Target shape: (B, 1, H, W)
             target = bev_gt.unsqueeze(1)
@@ -112,6 +118,8 @@ def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
 
         # Backward
         scaler.scale(loss).backward()
+        if model.use_temporal:
+            sequence_state.update(output["hidden"])
 
         # Gradient accumulation
         if (batch_idx + 1) % accum_steps == 0:
@@ -174,24 +182,34 @@ def validate(model, dataloader, criterion, device, cfg):
     metrics = OccupancyMetrics()
     total_loss = 0.0
     num_batches = 0
+    sequence_state = TemporalSequenceState()
 
     for batch in dataloader:
         images = batch["images"].to(device)
         intrinsics = batch["intrinsics"].to(device)
         extrinsics = batch["extrinsics"].to(device)
         bev_gt = batch["bev_gt"].to(device)
+        ego_motion = batch["ego_motion"].to(device)
 
         model_input = {
             "images": images,
             "intrinsics": intrinsics,
             "extrinsics": extrinsics,
+            "ego_motion": ego_motion,
         }
+        prev_hidden = None
+        if model.use_temporal:
+            prev_hidden = sequence_state.previous(
+                batch["scene_tokens"], batch["is_first_frame"]
+            )
 
         amp_enabled = cfg.get("use_amp", True) and device.type == "cuda"
         with torch.amp.autocast("cuda", enabled=amp_enabled):
-            output = model(model_input)
+            output = model(model_input, prev_hidden=prev_hidden)
             target = bev_gt.unsqueeze(1)
             loss, loss_dict = criterion(output["predictions"], target)
+        if model.use_temporal:
+            sequence_state.update(output["hidden"])
 
         total_loss += loss_dict["total_loss"]
         num_batches += 1
@@ -256,7 +274,7 @@ def main():
 
     train_loader = DataLoader(
         train_dataset, batch_size=train_cfg["batch_size"],
-        shuffle=True, num_workers=train_cfg["num_workers"],
+        shuffle=not model.use_temporal, num_workers=train_cfg["num_workers"],
         collate_fn=collate_fn, pin_memory=True, drop_last=True,
     )
     val_loader = DataLoader(

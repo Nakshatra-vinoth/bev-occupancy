@@ -114,7 +114,7 @@ def create_occupancy_grid(points, x_bound=(-50.0, 50.0, 0.5),
         min_points: minimum points in a cell to mark as occupied
     
     Returns:
-        grid: (H, W) binary occupancy grid
+        grid: (ny, nx) binary occupancy tensor with axes ``[y, x]``
     """
     nx = int((x_bound[1] - x_bound[0]) / x_bound[2])  # 200
     ny = int((y_bound[1] - y_bound[0]) / y_bound[2])  # 200
@@ -142,6 +142,7 @@ def create_occupancy_grid(points, x_bound=(-50.0, 50.0, 0.5),
     y_idx = np.clip(y_idx, 0, ny - 1)
 
     # Count points per cell
+    # Canonical BEV storage is row=y, column=x.
     grid = np.zeros((ny, nx), dtype=np.float32)
     np.add.at(grid, (y_idx, x_idx), 1)
 

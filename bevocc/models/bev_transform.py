@@ -10,6 +10,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from bevocc.geometry import BEVGrid
+
 
 class LiftSplat(nn.Module):
     """
@@ -18,7 +20,7 @@ class LiftSplat(nn.Module):
     1. Create a frustum of 3D points for each camera
     2. Weight image features by depth distribution (Lift)
     3. Project weighted features into BEV voxel grid (Splat)
-    4. Collapse height dimension to get BEV features
+    4. Filter the configured height interval and collapse to a 2D BEV tensor
     """
 
     def __init__(self, feat_dim=160, depth_channels=112,
@@ -39,31 +41,35 @@ class LiftSplat(nn.Module):
         self.z_bound = z_bound
 
         # Grid dimensions
-        self.nx = int((x_bound[1] - x_bound[0]) / x_bound[2])  # 200
-        self.ny = int((y_bound[1] - y_bound[0]) / y_bound[2])  # 200
+        self.grid = BEVGrid(tuple(x_bound), tuple(y_bound))
+        self.nx = self.grid.nx
+        self.ny = self.grid.ny
         self.nz = int((z_bound[1] - z_bound[0]) / z_bound[2])  # 1
 
         # Depth bins (uniform spacing)
-        self.depth_bins = torch.linspace(
+        self.register_buffer("depth_bins", torch.linspace(
             depth_min, depth_max, depth_channels
-        )
+        ))
 
-        # Frustum will be created on first forward pass
-        self.frustum = None
+        # Keyed by feature/image shape, device and dtype. Frustums are derived
+        # tensors, not persistent model state.
+        self._frustum_cache = {}
 
-    def create_frustum(self, feat_h, feat_w, device):
+    def create_frustum(self, feat_h, feat_w, img_h, img_w, device, dtype):
         """
         Create a frustum of 3D points in camera coordinate frame.
         
         Returns:
             frustum: (D, H, W, 3) - 3D coordinates for each depth/pixel combo
         """
-        depth_bins = self.depth_bins.to(device)
+        depth_bins = self.depth_bins.to(device=device, dtype=dtype)
 
         # Create meshgrid of pixel coordinates
         # These are in the feature map resolution (not original image)
-        ys = torch.arange(feat_h, device=device).float()
-        xs = torch.arange(feat_w, device=device).float()
+        # Map feature-cell centers to resized-image pixel coordinates. The
+        # -0.5 term follows the standard pixel-center resize convention.
+        ys = (torch.arange(feat_h, device=device, dtype=dtype) + 0.5) * (img_h / feat_h) - 0.5
+        xs = (torch.arange(feat_w, device=device, dtype=dtype) + 0.5) * (img_w / feat_w) - 0.5
         ys, xs = torch.meshgrid(ys, xs, indexing="ij")
 
         # Expand to depth dimension: (D, H, W)
@@ -90,18 +96,15 @@ class LiftSplat(nn.Module):
             geom: (B, N, D, H, W, 3) 3D points in ego frame
         """
         device = intrinsics.device
+        dtype = intrinsics.dtype
         B, N = intrinsics.shape[:2]
 
-        if self.frustum is None or self.frustum.device != device:
-            self.frustum = self.create_frustum(feat_h, feat_w, device)
-
-        frustum = self.frustum.clone()  # (D, H, W, 3)
-
-        # Scale pixel coordinates from feature map to original image resolution
-        scale_x = img_w / feat_w
-        scale_y = img_h / feat_h
-        frustum[..., 0] *= scale_x
-        frustum[..., 1] *= scale_y
+        cache_key = (feat_h, feat_w, img_h, img_w, device.type, device.index, dtype)
+        if cache_key not in self._frustum_cache:
+            self._frustum_cache[cache_key] = self.create_frustum(
+                feat_h, feat_w, img_h, img_w, device, dtype
+            )
+        frustum = self._frustum_cache[cache_key]
 
         # Unproject: pixel coords + depth → camera 3D coords
         # p_cam = K^{-1} @ [u*d, v*d, d]^T
@@ -114,12 +117,11 @@ class LiftSplat(nn.Module):
         points[:, 1] *= points[:, 2]
 
         # Apply inverse intrinsics: (B, N, 3, 3) @ (D*H*W, 3, 1) → camera coords
-        inv_intrinsics = torch.inverse(intrinsics)  # (B, N, 3, 3)
         points = points.unsqueeze(0).unsqueeze(0)  # (1, 1, D*H*W, 3)
         points = points.expand(B, N, -1, -1)       # (B, N, D*H*W, 3)
         
-        # Matrix multiply: camera_coords = K_inv @ pixel_coords
-        cam_coords = torch.einsum("bnij,bnpj->bnpi", inv_intrinsics, points)
+        # Solve K @ p_camera = [u*d, v*d, d] without explicitly forming K^-1.
+        cam_coords = torch.linalg.solve(intrinsics, points.transpose(-1, -2)).transpose(-1, -2)
 
         # Apply extrinsics: camera → ego frame
         # Add homogeneous coordinate
@@ -145,21 +147,20 @@ class LiftSplat(nn.Module):
             features: (B, N, D, H, W, C) depth-weighted features
         
         Returns:
-            bev: (B, C, nx, ny) BEV feature map
+            bev: (B, C, ny, nx) with tensor axes ``[y, x]``
         """
         B, N, D, H, W, C = features.shape
         device = features.device
 
         # Compute voxel indices for each point
         # X axis
-        x_idx = ((geom[..., 0] - self.x_bound[0]) / self.x_bound[2]).long()
-        # Y axis
-        y_idx = ((geom[..., 1] - self.y_bound[0]) / self.y_bound[2]).long()
+        y_idx, x_idx = self.grid.metric_to_indices(geom[..., 0], geom[..., 1])
 
         # Valid mask: points that fall within the BEV grid
         valid = (
             (x_idx >= 0) & (x_idx < self.nx) &
-            (y_idx >= 0) & (y_idx < self.ny)
+            (y_idx >= 0) & (y_idx < self.ny) &
+            (geom[..., 2] >= self.z_bound[0]) & (geom[..., 2] < self.z_bound[1])
         )
 
         # Flatten everything for scatter
@@ -172,13 +173,15 @@ class LiftSplat(nn.Module):
         batch_idx = torch.arange(B, device=device).view(B, 1, 1, 1, 1)
         batch_idx = batch_idx.expand(B, N, D, H, W)[valid]
 
-        linear_idx = batch_idx * (self.nx * self.ny) + x_idx_flat * self.ny + y_idx_flat
+        linear_idx = batch_idx * (self.nx * self.ny) + y_idx_flat * self.nx + x_idx_flat
 
         # Scatter-add features into BEV grid
-        bev = torch.zeros(B * self.nx * self.ny, C, device=device)
+        bev = torch.zeros(
+            B * self.nx * self.ny, C, device=device, dtype=features.dtype
+        )
         bev.scatter_add_(0, linear_idx.unsqueeze(-1).expand(-1, C), feats_flat)
-        bev = bev.view(B, self.nx, self.ny, C)
-        bev = bev.permute(0, 3, 1, 2)  # (B, C, nx, ny)
+        bev = bev.view(B, self.ny, self.nx, C)
+        bev = bev.permute(0, 3, 1, 2)  # (B, C, ny, nx)
 
         return bev
 
@@ -196,7 +199,7 @@ class LiftSplat(nn.Module):
             img_h, img_w: original image dimensions
         
         Returns:
-            bev_features: (B, C, nx, ny) BEV feature map
+            bev_features: (B, C, ny, nx) BEV feature map
         """
         B, N, C, H, W = context_features.shape
         D = depth_dist.shape[2]

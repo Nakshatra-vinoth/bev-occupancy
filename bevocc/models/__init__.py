@@ -2,13 +2,13 @@
 from .bevocc import BEVOcc
 from .backbone import EfficientNetBackbone, DepthNet
 from .bev_transform import LiftSplat
-from .temporal_fusion import TemporalFusion
+from .temporal_fusion import TemporalFusion, TemporalSequenceState
 from .bev_encoder import BEVEncoder, OccupancyHead
 
 __all__ = [
     "BEVOcc",
     "EfficientNetBackbone", "DepthNet",
     "LiftSplat",
-    "TemporalFusion",
+    "TemporalFusion", "TemporalSequenceState",
     "BEVEncoder", "OccupancyHead",
 ]

@@ -6,6 +6,7 @@ Fuses stride-16 and stride-32 endpoints into a stride-16 feature map.
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from efficientnet_pytorch import EfficientNet
 
 
@@ -21,6 +22,7 @@ class EfficientNetBackbone(nn.Module):
     def __init__(self, out_channels=160, pretrained=False):
         super().__init__()
         self.out_channels = out_channels
+        self.output_stride = 16
 
         # Load pretrained EfficientNet-B4
         if pretrained:
@@ -37,11 +39,9 @@ class EfficientNetBackbone(nn.Module):
 
         # We'll extract from the EfficientNet endpoints
         # and build a small FPN-like neck
-        self.up = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True)
-
         # Lateral connections (using actual channel counts)
-        self.lateral_s16 = nn.Conv2d(448, out_channels, 1)
-        self.lateral_s8 = nn.Conv2d(160, out_channels, 1)
+        self.lateral_s32 = nn.Conv2d(448, out_channels, 1)
+        self.lateral_s16 = nn.Conv2d(160, out_channels, 1)
 
         # Smooth after fusion
         self.smooth = nn.Sequential(
@@ -61,12 +61,14 @@ class EfficientNetBackbone(nn.Module):
         endpoints = self._extract_endpoints(x)
 
         # FPN-style fusion
-        p_s16 = self.lateral_s16(endpoints["stride_32"])
-        p_s8 = self.lateral_s8(endpoints["stride_16"])
+        p32 = self.lateral_s32(endpoints["stride_32"])
+        p16 = self.lateral_s16(endpoints["stride_16"])
 
         # Top-down fusion
-        p_s8 = p_s8 + self.up(p_s16)
-        out = self.smooth(p_s8)
+        p16 = p16 + F.interpolate(
+            p32, size=p16.shape[-2:], mode="bilinear", align_corners=False
+        )
+        out = self.smooth(p16)
 
         return out
 

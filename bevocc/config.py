@@ -67,11 +67,6 @@ def validate_config(config: Any) -> dict[str, Any]:
         raise ConfigError("Phase 0 supports binary occupancy only (occupancy_classes=1).")
     if not isinstance(model.get("backbone_pretrained", False), bool):
         raise ConfigError("config.model.backbone_pretrained must be true or false.")
-    if model["use_temporal"]:
-        raise ConfigError(
-            "Temporal fusion is retained but intentionally disabled during Phase 0. "
-            "Set config.model.use_temporal=false until Phase 1 geometry and sequence tests pass."
-        )
 
     data = config["data"]
     for key in ("dataroot", "version", "train_split", "val_split", "cameras", "input_size", "gt_dir"):
@@ -98,6 +93,11 @@ def validate_config(config: Any) -> dict[str, Any]:
         raise ConfigError("Deep-supervision weights must match the three BEV encoder scales.")
     if training["lr"] <= 0 or training["min_lr"] < 0 or training["min_lr"] > training["lr"]:
         raise ConfigError("Learning rates must satisfy 0 <= min_lr <= lr.")
+    if model["use_temporal"] and training["batch_size"] != 1:
+        raise ConfigError(
+            "Stateful temporal training currently requires config.training.batch_size=1 "
+            "to preserve scene ordering and one hidden state per stream."
+        )
 
     evaluation = config["evaluation"]
     threshold = _require(evaluation, "iou_threshold", "config.evaluation")
@@ -129,8 +129,10 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
 
 
 def bev_grid_shape(config: dict[str, Any]) -> tuple[int, int]:
-    """Return the canonical tensor shape (x cells, y cells)."""
+    """Return the canonical tensor shape ``(y cells, x cells)``."""
     model = config["model"]
     x = _validate_bound(model["bev_x_bound"], "config.model.bev_x_bound")
     y = _validate_bound(model["bev_y_bound"], "config.model.bev_y_bound")
-    return int(round((x[1] - x[0]) / x[2])), int(round((y[1] - y[0]) / y[2]))
+    nx = int(round((x[1] - x[0]) / x[2]))
+    ny = int(round((y[1] - y[0]) / y[2]))
+    return ny, nx

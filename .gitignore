@@ -23,8 +23,8 @@ venv/
 .ipynb_checkpoints/
 
 # Datasets and generated labels
-data/
-bev_gt/
+/data/
+/bev_gt/
 *.npy
 *.npz
 

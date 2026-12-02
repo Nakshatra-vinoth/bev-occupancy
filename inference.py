@@ -45,13 +45,23 @@ def _load_matplotlib():
 
 from bevocc.config import bev_grid_shape, load_config
 from bevocc.data import validate_nuscenes_layout
+from bevocc.geometry import BEVGrid
 from bevocc.logging_utils import configure_logging
 from bevocc.models import BEVOcc
 
 LOGGER = logging.getLogger("bevocc.inference")
 
 
-def visualize_bev(pred_prob, gt=None, save_path=None, title="BEV Occupancy"):
+def ego_grid_position(x_bound, y_bound):
+    """Return plotting coordinates ``(column_x, row_y)`` for the ego origin."""
+    grid = BEVGrid(tuple(x_bound), tuple(y_bound))
+    column_x = (0.0 - grid.x_bound[0]) / grid.x_bound[2] - 0.5
+    row_y = (0.0 - grid.y_bound[0]) / grid.y_bound[2] - 0.5
+    return column_x, row_y
+
+
+def visualize_bev(pred_prob, gt=None, save_path=None, title="BEV Occupancy",
+                  x_bound=(-50.0, 50.0, 0.5), y_bound=(-50.0, 50.0, 0.5)):
     """
     Visualize BEV occupancy prediction as a heatmap.
     
@@ -77,7 +87,7 @@ def visualize_bev(pred_prob, gt=None, save_path=None, title="BEV Occupancy"):
     ax.set_ylabel("Y (grid cells)")
 
     # Add ego vehicle marker at center
-    cx, cy = pred_prob.shape[1] // 2, pred_prob.shape[0] // 2
+    cx, cy = ego_grid_position(x_bound, y_bound)
     ax.plot(cx, cy, "w^", markersize=10, label="Ego")
     ax.legend(loc="upper right")
     plt.colorbar(im, ax=ax, fraction=0.046)
@@ -100,7 +110,8 @@ def visualize_bev(pred_prob, gt=None, save_path=None, title="BEV Occupancy"):
     plt.close()
 
 
-def visualize_full(images, pred_prob, gt=None, save_path=None, camera_names=None):
+def visualize_full(images, pred_prob, gt=None, save_path=None, camera_names=None,
+                   x_bound=(-50.0, 50.0, 0.5), y_bound=(-50.0, 50.0, 0.5)):
     """
     Full visualization: camera images + BEV prediction + GT.
     
@@ -137,7 +148,7 @@ def visualize_full(images, pred_prob, gt=None, save_path=None, camera_names=None
     ax = fig.add_subplot(3, 3, 7)
     ax.imshow(pred_prob, cmap=cmap, vmin=0, vmax=1, origin="lower")
     ax.set_title("BEV Prediction", fontsize=10)
-    cx, cy = pred_prob.shape[1] // 2, pred_prob.shape[0] // 2
+    cx, cy = ego_grid_position(x_bound, y_bound)
     ax.plot(cx, cy, "w^", markersize=8)
 
     if gt is not None:
@@ -169,6 +180,10 @@ def main():
     parser.add_argument("--output-dir", type=str, default="vis")
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument(
+        "--temporal-history", type=int, default=8,
+        help="Maximum contiguous keyframes replayed before a temporal target.",
+    )
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args()
     configure_logging(args.log_level)
@@ -208,23 +223,41 @@ def main():
         import random
         indices = random.sample(range(len(val_dataset)), min(args.num_samples, len(val_dataset)))
 
-    camera_names = NuScenesBEVDataset.CAMERAS
+    camera_names = list(val_dataset.cameras)
+    token_to_index = {token: i for i, token in enumerate(val_dataset.samples)}
 
     print(f"Visualizing {len(indices)} samples...")
     for idx in indices:
-        sample = val_dataset[idx]
+        context_indices = [idx]
+        if model.use_temporal:
+            if args.temporal_history <= 0:
+                raise ValueError("--temporal-history must be positive.")
+            context_indices = []
+            token_cursor = val_dataset.samples[idx]
+            while token_cursor and len(context_indices) < args.temporal_history:
+                context_idx = token_to_index.get(token_cursor)
+                if context_idx is None:
+                    break
+                context_indices.append(context_idx)
+                token_cursor = nusc.get("sample", token_cursor)["prev"]
+            context_indices.reverse()
+
+        hidden = None
+        sample = None
+        output = None
+        for context_idx in context_indices:
+            sample = val_dataset[context_idx]
+            batch = {
+                "images": sample["images"].unsqueeze(0).to(device),
+                "intrinsics": sample["intrinsics"].unsqueeze(0).to(device),
+                "extrinsics": sample["extrinsics"].unsqueeze(0).to(device),
+                "ego_motion": sample["ego_motion"].unsqueeze(0).to(device),
+            }
+            with torch.no_grad(), torch.amp.autocast("cuda", enabled=device.type == "cuda"):
+                output = model(batch, prev_hidden=hidden)
+            hidden = output["hidden"]
+
         token = sample["sample_token"]
-
-        # Prepare batch
-        batch = {
-            "images": sample["images"].unsqueeze(0).to(device),
-            "intrinsics": sample["intrinsics"].unsqueeze(0).to(device),
-            "extrinsics": sample["extrinsics"].unsqueeze(0).to(device),
-        }
-
-        # Predict
-        with torch.no_grad(), torch.amp.autocast("cuda", enabled=device.type == "cuda"):
-            output = model(batch)
 
         pred_prob = torch.sigmoid(output["predictions"][0]).squeeze().cpu().numpy()
         gt = sample["bev_gt"].numpy()
@@ -241,10 +274,15 @@ def main():
 
         # Visualize
         save_path = os.path.join(args.output_dir, f"{token[:8]}_full.png")
-        visualize_full(imgs, pred_prob, gt, save_path, camera_names)
+        x_bound = tuple(cfg["model"]["bev_x_bound"])
+        y_bound = tuple(cfg["model"]["bev_y_bound"])
+        visualize_full(
+            imgs, pred_prob, gt, save_path, camera_names,
+            x_bound=x_bound, y_bound=y_bound,
+        )
 
         save_path = os.path.join(args.output_dir, f"{token[:8]}_bev.png")
-        visualize_bev(pred_prob, gt, save_path)
+        visualize_bev(pred_prob, gt, save_path, x_bound=x_bound, y_bound=y_bound)
 
     print(f"Done! Visualizations saved to {args.output_dir}/")
 

@@ -1,7 +1,9 @@
 import unittest
 import tempfile
 
-from bevocc.data.nuscenes_dataset import NuScenesBEVDataset, validate_nuscenes_layout
+import torch
+
+from bevocc.data.nuscenes_dataset import NuScenesBEVDataset, collate_fn, validate_nuscenes_layout
 
 
 class DatasetSplitTests(unittest.TestCase):
@@ -29,6 +31,21 @@ class DatasetSplitTests(unittest.TestCase):
             missing = f"{temp_dir}/not-there"
             with self.assertRaisesRegex(FileNotFoundError, "Update config.data.dataroot"):
                 validate_nuscenes_layout(missing, "v1.0-mini")
+
+    def test_collate_preserves_scene_boundaries(self):
+        item = {
+            "images": torch.zeros(1, 3, 2, 2),
+            "intrinsics": torch.eye(3).unsqueeze(0),
+            "extrinsics": torch.eye(4).unsqueeze(0),
+            "bev_gt": torch.zeros(2, 3),
+            "ego_motion": torch.eye(4),
+            "sample_token": "sample-a",
+            "scene_token": "scene-a",
+            "is_first_frame": True,
+        }
+        batch = collate_fn([item])
+        self.assertEqual(batch["scene_tokens"], ["scene-a"])
+        self.assertEqual(batch["is_first_frame"], [True])
 
 
 if __name__ == "__main__":

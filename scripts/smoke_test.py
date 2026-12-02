@@ -9,6 +9,9 @@ from pathlib import Path
 
 import torch
 
+# Avoid severe small-tensor thread oversubscription on constrained WSL CPUs.
+torch.set_num_threads(min(4, torch.get_num_threads()))
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -20,15 +23,15 @@ from bevocc.models import BEVOcc
 LOGGER = logging.getLogger("bevocc.smoke")
 
 
-def synthetic_config():
+def synthetic_config(use_temporal=False):
     return validate_config({
         "model": {
             "backbone": "efficientnet-b4", "backbone_pretrained": False,
             "image_feat_dim": 32, "depth_channels": 4,
             "depth_min": 1.0, "depth_max": 5.0,
-            "bev_x_bound": [-2.0, 2.0, 1.0], "bev_y_bound": [-2.0, 2.0, 1.0],
+            "bev_x_bound": [-4.0, 4.0, 1.0], "bev_y_bound": [-2.0, 2.0, 1.0],
             "bev_z_bound": [-3.0, 3.0, 6.0], "bev_encoder_channels": [8, 16, 32],
-            "use_temporal": False, "temporal_hidden_dim": 16, "occupancy_classes": 1,
+            "use_temporal": use_temporal, "temporal_hidden_dim": 16, "occupancy_classes": 1,
         },
         "data": {
             "dataroot": "unused", "version": "synthetic", "train_split": "train",
@@ -63,7 +66,7 @@ def run_smoke_test():
     with torch.no_grad():
         output = model(batch)
 
-    expected = (batch_size, 1, 4, 4)
+    expected = (batch_size, 1, 4, 8)
     shapes = [tuple(pred.shape) for pred in output["predictions"]]
     if shapes != [expected, expected, expected]:
         raise AssertionError(f"Unexpected prediction shapes: {shapes}; expected {expected}.")
