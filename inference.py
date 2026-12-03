@@ -112,6 +112,7 @@ def visualize_bev(pred_prob, gt=None, save_path=None, title="BEV Occupancy",
 
 
 def visualize_full(images, pred_prob, gt=None, save_path=None, camera_names=None,
+                   threshold=0.5,
                    x_bound=(-50.0, 50.0, 0.5), y_bound=(-50.0, 50.0, 0.5)):
     """
     Full visualization: camera images + BEV prediction + GT.
@@ -147,24 +148,30 @@ def visualize_full(images, pred_prob, gt=None, save_path=None, camera_names=None
     cmap = LinearSegmentedColormap.from_list("occ", colors)
     cmap.set_bad(color="#555555")
 
+    extent = [x_bound[0], x_bound[1], y_bound[0], y_bound[1]]
     ax = fig.add_subplot(3, 3, 7)
-    ax.imshow(pred_prob, cmap=cmap, vmin=0, vmax=1, origin="lower")
-    ax.set_title("BEV Prediction", fontsize=10)
-    cx, cy = ego_grid_position(x_bound, y_bound)
-    ax.plot(cx, cy, "w^", markersize=8)
+    ax.imshow(pred_prob, cmap=cmap, vmin=0, vmax=1, origin="lower", extent=extent)
+    ax.set_title("Predicted occupied probability", fontsize=10)
+    ax.plot(0, 0, "w^", markersize=8)
+    ax.set_xlabel("x forward (m)")
+    ax.set_ylabel("y left (m)")
 
     if gt is not None:
         ax = fig.add_subplot(3, 3, 8)
-        ax.imshow(gt, cmap=cmap, vmin=0, vmax=1, origin="lower")
-        ax.set_title("Ground Truth", fontsize=10)
-        ax.plot(cx, cy, "w^", markersize=8)
+        ax.imshow(gt, cmap=cmap, vmin=0, vmax=1, origin="lower", extent=extent)
+        ax.set_title("GT: FREE / OCCUPIED / UNKNOWN (gray)", fontsize=10)
+        ax.plot(0, 0, "w^", markersize=8)
+        ax.set_xlabel("x forward (m)")
+        ax.set_ylabel("y left (m)")
 
-        # Difference map
+        # Thresholded output is shown separately from the calibrated probability.
         ax = fig.add_subplot(3, 3, 9)
-        diff = np.abs(pred_prob - gt)
-        ax.imshow(diff, cmap="hot", vmin=0, vmax=1, origin="lower")
-        ax.set_title("Error Map", fontsize=10)
-        ax.plot(cx, cy, "w^", markersize=8)
+        ax.imshow(pred_prob > threshold, cmap=cmap, vmin=0, vmax=1,
+                  origin="lower", extent=extent)
+        ax.set_title(f"Thresholded prediction (p > {threshold:g})", fontsize=10)
+        ax.plot(0, 0, "w^", markersize=8)
+        ax.set_xlabel("x forward (m)")
+        ax.set_ylabel("y left (m)")
 
     plt.tight_layout()
     if save_path:
@@ -182,6 +189,12 @@ def main():
     parser.add_argument("--output-dir", type=str, default="vis")
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument("--split", choices=("train", "val"), default="val")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--checkpoint-tokens", choices=("train", "val"), default=None,
+        help="Select samples from the token provenance stored in the checkpoint.",
+    )
     parser.add_argument(
         "--temporal-history", type=int, default=8,
         help="Maximum contiguous keyframes replayed before a temporal target.",
@@ -199,7 +212,7 @@ def main():
 
     # Build model
     model = BEVOcc(cfg).to(device)
-    ckpt = torch.load(args.checkpoint, map_location=device)
+    ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
     model.load_state_dict(ckpt["model"])
     model.eval()
 
@@ -209,7 +222,7 @@ def main():
 
     nusc = NuScenes(version=data_cfg["version"], dataroot=data_cfg["dataroot"], verbose=True)
     val_dataset = NuScenesBEVDataset(
-        nusc, split=data_cfg["val_split"], config=data_cfg,
+        nusc, split=data_cfg[f"{args.split}_split"], config=data_cfg,
         expected_bev_shape=bev_grid_shape(cfg),
         expected_grid_bounds=(cfg["model"]["bev_x_bound"], cfg["model"]["bev_y_bound"]),
     )
@@ -222,9 +235,24 @@ def main():
             raise ValueError(
                 f"Sample token {args.sample_token!r} is not present in the configured validation split."
             )
+    elif args.checkpoint_tokens:
+        desired = ckpt.get(f"{args.checkpoint_tokens}_tokens")
+        if not desired:
+            raise ValueError(
+                f"Checkpoint has no {args.checkpoint_tokens}_tokens provenance."
+            )
+        token_to_index = {token: index for index, token in enumerate(val_dataset.samples)}
+        missing = [token for token in desired if token not in token_to_index]
+        if missing:
+            raise ValueError(
+                f"{len(missing)} checkpoint tokens are absent from selected {args.split} split."
+            )
+        indices = [token_to_index[token] for token in desired[:args.num_samples]]
     else:
         import random
-        indices = random.sample(range(len(val_dataset)), min(args.num_samples, len(val_dataset)))
+        indices = random.Random(args.seed).sample(
+            range(len(val_dataset)), min(args.num_samples, len(val_dataset))
+        )
 
     camera_names = list(val_dataset.cameras)
     token_to_index = {token: i for i, token in enumerate(val_dataset.samples)}
@@ -284,7 +312,7 @@ def main():
         x_bound = tuple(cfg["model"]["bev_x_bound"])
         y_bound = tuple(cfg["model"]["bev_y_bound"])
         visualize_full(
-            imgs, pred_prob, gt, save_path, camera_names,
+            imgs, pred_prob, gt, save_path, camera_names, threshold=args.threshold,
             x_bound=x_bound, y_bound=y_bound,
         )
 

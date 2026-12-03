@@ -7,7 +7,7 @@ Lift-Splat, multi-scale BEV encoder, and binary occupancy-head design.
 The repository is being validated incrementally. It is research software, not
 a safety-certified autonomous-driving component.
 
-## Current Phase 2 status
+## Current Phase 3 status
 
 Phase 0 made the camera-only baseline importable and reproducible. Phase 1
 standardizes BEV tensors as `[batch, channels, y, x]`, corrects camera-to-keyframe
@@ -20,6 +20,16 @@ Phase 2 adds single-sweep LiDAR ray supervision with explicit FREE, OCCUPIED
 and UNKNOWN semantics. The model remains camera-only and binary; a validity
 mask excludes UNKNOWN cells from loss and metrics. See
 [docs/occupancy-supervision.md](docs/occupancy-supervision.md).
+
+Phase 3 adds reproducible experiment manifests, deterministic subsets,
+checkpoint/resume state, class-balance metrics, traceable evaluation timing,
+and qualitative prediction panels. All 404 nuScenes-mini occupancy targets were
+strictly validated. An eight-sample, six-camera CPU diagnostic deliberately
+overfit its training samples (best valid-cell IoU 0.9135); this is a pipeline
+sanity result, **not** mini-validation performance or a benchmark. Official
+mini-train/mini-val training was not run because the available machine has no
+CUDA device and the measured CPU cost is impractical. See
+[docs/phase3_baseline.md](docs/phase3_baseline.md).
 
 The historical README reported the following nuScenes validation values:
 
@@ -137,7 +147,7 @@ python scripts/generate_gt.py --dataroot data/nuscenes --version v1.0-mini \
 ```
 
 Missing GT is a hard error; the loader never substitutes an all-free grid.
-For mini experiments use `configs/bevocc_mini.py`; train/val are mapped to the
+For mini experiments use the Phase 3 configurations documented above; train/val are mapped to the
 official `mini_train`/`mini_val` scene lists.
 
 ## Entry points
@@ -153,7 +163,7 @@ python inference.py --config configs/bevocc_mini.py \
 These commands require a correctly installed nuScenes environment and generated
 GT. No trained checkpoint is included.
 
-## Known limitations after Phase 2
+## Known limitations after Phase 3
 
 - Geometry and temporal behavior passed synthetic and nuScenes mini validation,
   but full trainval and CUDA execution remain unverified.
@@ -165,6 +175,10 @@ GT. No trained checkpoint is included.
   implemented.
 - The Lift-Splat implementation explicitly materializes a large feature volume.
 - Full nuScenes training, CUDA, throughput, and benchmark reproducibility are unverified.
+- The reported 0.9135 IoU is memorization on eight training samples and says
+  nothing about generalization. Official mini validation remains unmeasured.
+- The sigmoid output is trained with class-weighted BCE and has not been
+  calibrated as a probabilistic occupancy estimate.
 
 ## Attribution and license
 

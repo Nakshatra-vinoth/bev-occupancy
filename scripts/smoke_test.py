@@ -40,8 +40,10 @@ def synthetic_config(use_temporal=False):
         },
         "training": {
             "epochs": 1, "batch_size": 1, "num_workers": 0, "optimizer": "adamw",
-            "lr": 2e-4, "weight_decay": 1e-2, "scheduler": "cosine",
-            "warmup_epochs": 0, "min_lr": 1e-6, "use_amp": False, "grad_clip": 5.0,
+            "lr": 2e-4, "backbone_lr_multiplier": 1.0,
+            "weight_decay": 1e-2, "scheduler": "cosine",
+            "warmup_epochs": 0, "min_lr": 1e-6, "use_amp": False,
+            "freeze_batch_norm": False, "grad_clip": 5.0,
             "accumulation_steps": 1, "distance_weight_alpha": 1.0,
             "bce_pos_weight": 2.5, "deep_supervision_weights": [1.0, 0.5, 0.25],
             "save_every": 1, "checkpoint_dir": "unused",

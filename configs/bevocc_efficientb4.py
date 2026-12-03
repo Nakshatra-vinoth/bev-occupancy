@@ -64,6 +64,9 @@ config = dict(
         # Optimizer
         optimizer="adamw",
         lr=2e-4,
+        # Use 0.1 for a pretrained backbone; offline/random initialization must
+        # not be silently trained ten times slower than the remaining model.
+        backbone_lr_multiplier=1.0,
         weight_decay=1e-2,
         # Scheduler
         scheduler="cosine",
@@ -71,6 +74,10 @@ config = dict(
         min_lr=1e-6,
         # Mixed precision
         use_amp=True,
+        # BatchNorm running statistics are unreliable for tiny per-device
+        # batches. Set true for batch-size-one diagnostics; affine parameters
+        # remain trainable and the architecture is unchanged.
+        freeze_batch_norm=False,
         # Gradient
         grad_clip=5.0,
         accumulation_steps=2,        # effective batch = 4 * 2 = 8

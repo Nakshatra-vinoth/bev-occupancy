@@ -91,7 +91,9 @@ def validate_config(config: Any) -> dict[str, Any]:
     training = config["training"]
     for key in (
         "epochs", "batch_size", "num_workers", "optimizer", "lr", "weight_decay",
-        "warmup_epochs", "min_lr", "use_amp", "grad_clip", "accumulation_steps",
+        "backbone_lr_multiplier",
+        "warmup_epochs", "min_lr", "use_amp", "freeze_batch_norm", "grad_clip",
+        "accumulation_steps",
         "distance_weight_alpha", "bce_pos_weight", "deep_supervision_weights",
         "save_every", "checkpoint_dir",
     ):
@@ -103,6 +105,10 @@ def validate_config(config: Any) -> dict[str, Any]:
         raise ConfigError("Deep-supervision weights must match the three BEV encoder scales.")
     if training["lr"] <= 0 or training["min_lr"] < 0 or training["min_lr"] > training["lr"]:
         raise ConfigError("Learning rates must satisfy 0 <= min_lr <= lr.")
+    if training["backbone_lr_multiplier"] <= 0:
+        raise ConfigError("config.training.backbone_lr_multiplier must be positive.")
+    if not isinstance(training["freeze_batch_norm"], bool):
+        raise ConfigError("config.training.freeze_batch_norm must be true or false.")
     if model["use_temporal"] and training["batch_size"] != 1:
         raise ConfigError(
             "Stateful temporal training currently requires config.training.batch_size=1 "

@@ -42,6 +42,8 @@ class OccupancyMetrics:
         self.total_weight = 0.0
         self.correct = 0
         self.observed_cells = 0
+        self.occupied_cells = 0
+        self.free_cells = 0
         self.n_samples = 0
 
         # Per-distance-bin accumulators
@@ -83,6 +85,8 @@ class OccupancyMetrics:
             self.fn += np.sum(valid & (p == 0) & (t == 1))
             self.correct += np.sum(valid & (p == t))
             self.observed_cells += np.sum(valid)
+            self.occupied_cells += np.sum(valid & (t == 1))
+            self.free_cells += np.sum(valid & (t == 0))
 
             # Distance-weighted error
             error = np.abs(p - t)
@@ -131,6 +135,10 @@ class OccupancyMetrics:
         results["recall"] = self.tp / max(self.tp + self.fn, 1)
         results["accuracy"] = self.correct / max(self.observed_cells, 1)
         results["observed_cells"] = int(self.observed_cells)
+        results["occupied_cells"] = int(self.occupied_cells)
+        results["free_cells"] = int(self.free_cells)
+        results["occupied_fraction"] = self.occupied_cells / max(self.observed_cells, 1)
+        results["free_fraction"] = self.free_cells / max(self.observed_cells, 1)
 
         # Per-distance-bin IoU
         for i in range(len(self.distance_bins) - 1):
@@ -158,6 +166,8 @@ class OccupancyMetrics:
             f"  Recall:                  {results['recall']:.4f}",
             f"  Observed-cell Accuracy:  {results['accuracy']:.4f}",
             f"  Observed cells:          {results['observed_cells']}",
+            f"  Occupied/free fraction: {results['occupied_fraction']:.4f} / "
+            f"{results['free_fraction']:.4f}",
             "-" * 50,
             "  Per-Distance IoU:",
         ]

@@ -13,7 +13,14 @@ Usage:
 """
 
 import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
 import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
 import numpy as np
 
 from bevocc.occupancy import (
@@ -139,11 +146,14 @@ def main():
     print(f"Output: {args.output_dir}")
 
     generated_stats = []
+    generated_tokens = []
+    skipped_tokens = []
     for sample in tqdm(samples, desc="Generating GT"):
         token = sample["token"]
         out_path = os.path.join(args.output_dir, f"{token}.npz")
 
         if os.path.exists(out_path) and not args.overwrite:
+            skipped_tokens.append(token)
             continue
 
         points, sensor_origin = load_keyframe_lidar(nusc, sample)
@@ -159,12 +169,62 @@ def main():
         )
         save_occupancy_target(out_path, target)
         generated_stats.append(target.statistics)
+        generated_tokens.append(token)
 
     print(f"Done! Generated {len(generated_stats)} new ground-truth files.")
     if generated_stats:
         for key in ("free_percent", "occupied_percent", "unknown_percent"):
             values = [stats[key] for stats in generated_stats]
             print(f"  Mean {key}: {np.mean(values):.3f}%")
+
+    try:
+        git_head = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
+            text=True,
+        ).strip()
+        git_status = subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=Path(__file__).resolve().parents[1],
+            text=True,
+        )
+        git_diff = subprocess.check_output(
+            ["git", "diff", "--binary"], cwd=Path(__file__).resolve().parents[1]
+        )
+    except (OSError, subprocess.CalledProcessError):
+        git_head, git_status, git_diff = None, "unavailable", b""
+    manifest = {
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "command": [sys.executable, *sys.argv],
+        "dataset": {
+            "dataroot": str(Path(args.dataroot).resolve()),
+            "version": args.version,
+            "scene_count": len(nusc.scene),
+            "sample_count": len(nusc.sample),
+        },
+        "schema_version": "bevocc-observed-occupancy-v1",
+        "generation": {
+            "requested_sample_count": len(samples),
+            "generated_tokens": generated_tokens,
+            "skipped_existing_tokens": skipped_tokens,
+            "x_bound": args.x_bound,
+            "y_bound": args.y_bound,
+            "num_sweeps": args.num_sweeps,
+            "ground_filter": ground_config.__dict__,
+            "raycast": raycast_config.__dict__,
+        },
+        "software": {
+            "python": sys.version,
+            "numpy": np.__version__,
+            "platform": platform.platform(),
+        },
+        "repository": {
+            "git_head": git_head,
+            "working_tree_status": git_status.splitlines(),
+            "working_diff_sha256": hashlib.sha256(git_diff).hexdigest(),
+        },
+    }
+    manifest_path = Path(args.output_dir) / "generation_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"Wrote generation manifest: {manifest_path}")
 
 
 if __name__ == "__main__":

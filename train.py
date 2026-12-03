@@ -18,22 +18,38 @@ Usage:
 """
 
 import argparse
+import json
 import logging
 import os
+from pathlib import Path
+import sys
 import time
 
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from bevocc.config import bev_grid_shape, load_config
 from bevocc.data import validate_nuscenes_layout
 from bevocc.logging_utils import configure_logging
+from bevocc.experiment import (
+    capture_rng_state,
+    deterministic_subset_indices,
+    restore_rng_state,
+    seed_everything,
+    write_reproducibility_bundle,
+)
 from bevocc.models import BEVOcc, TemporalSequenceState
 from bevocc.losses import MultiScaleLoss
 from bevocc.metrics import OccupancyMetrics
 
 LOGGER = logging.getLogger("bevocc.train")
+
+
+def freeze_batch_norm_statistics(module):
+    """Use fixed BatchNorm statistics while leaving affine weights trainable."""
+    if isinstance(module, nn.modules.batchnorm._BatchNorm):
+        module.eval()
 
 
 def build_optimizer(model, cfg):
@@ -47,7 +63,7 @@ def build_optimizer(model, cfg):
             other_params.append(param)
 
     param_groups = [
-        {"params": backbone_params, "lr": cfg["lr"] * 0.1},  # Lower LR for pretrained
+        {"params": backbone_params, "lr": cfg["lr"] * cfg["backbone_lr_multiplier"]},
         {"params": other_params, "lr": cfg["lr"]},
     ]
 
@@ -75,9 +91,12 @@ def build_scheduler(optimizer, cfg, steps_per_epoch):
 
 
 def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
-                    scaler, device, epoch, cfg, model_cfg, writer=None):
+                    scaler, device, epoch, cfg, model_cfg, writer=None,
+                    global_step=0):
     """Train for one epoch."""
     model.train()
+    if cfg.get("freeze_batch_norm", False):
+        model.apply(freeze_batch_norm_statistics)
     metrics = OccupancyMetrics(
         x_bound=tuple(model_cfg["bev_x_bound"]),
         y_bound=tuple(model_cfg["bev_y_bound"]),
@@ -135,6 +154,7 @@ def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
             scaler.update()
             optimizer.zero_grad()
             scheduler.step()
+            global_step += 1
 
         # Track metrics
         total_loss += loss_dict["total_loss"]
@@ -146,7 +166,6 @@ def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
 
         # Logging
         if batch_idx % 50 == 0:
-            global_step = epoch * len(dataloader) + batch_idx
             lr = optimizer.param_groups[1]["lr"]
             LOGGER.info(
                 "Epoch %d [%d/%d] loss=%.4f lr=%.6g",
@@ -173,11 +192,12 @@ def train_one_epoch(model, dataloader, criterion, optimizer, scheduler,
         scaler.update()
         optimizer.zero_grad()
         scheduler.step()
+        global_step += 1
 
     avg_loss = total_loss / max(num_batches, 1)
     results = metrics.compute()
 
-    return avg_loss, results
+    return avg_loss, results, global_step
 
 
 @torch.no_grad()
@@ -238,9 +258,22 @@ def main():
     parser.add_argument("--config", type=str, required=True)
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--gpu", type=int, default=0)
+    parser.add_argument("--experiment-dir", type=str, default=None)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--train-limit", type=int, default=None)
+    parser.add_argument("--val-limit", type=int, default=None)
+    parser.add_argument("--overfit", action="store_true",
+                        help="Validate on the exact deterministic training subset.")
+    parser.add_argument("--max-run-epochs", type=int, default=None,
+                        help="Limit epochs executed by this invocation; useful for resume tests.")
+    parser.add_argument("--cpu-threads", type=int, default=4)
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args()
     configure_logging(args.log_level)
+    if args.cpu_threads <= 0:
+        raise ValueError("--cpu-threads must be positive.")
+    torch.set_num_threads(args.cpu_threads)
+    seed_everything(args.seed)
 
     try:
         from torch.utils.tensorboard import SummaryWriter
@@ -255,6 +288,11 @@ def main():
     model_cfg = cfg["model"]
     data_cfg = cfg["data"]
     train_cfg = cfg["training"]
+    experiment_dir = Path(
+        args.experiment_dir or Path(train_cfg["checkpoint_dir"]).parent
+    ).resolve()
+    checkpoint_dir = experiment_dir / "checkpoints"
+    train_cfg["checkpoint_dir"] = str(checkpoint_dir)
     validate_nuscenes_layout(data_cfg["dataroot"], data_cfg["version"])
 
     # Device
@@ -284,15 +322,45 @@ def main():
         expected_grid_bounds=(model_cfg["bev_x_bound"], model_cfg["bev_y_bound"]),
     )
 
-    train_loader = DataLoader(
-        train_dataset, batch_size=train_cfg["batch_size"],
-        shuffle=not model.use_temporal, num_workers=train_cfg["num_workers"],
-        collate_fn=collate_fn, pin_memory=True, drop_last=True,
+    train_indices = deterministic_subset_indices(len(train_dataset), args.train_limit, args.seed)
+    train_tokens = [train_dataset.samples[index] for index in train_indices]
+    train_dataset_view = Subset(train_dataset, train_indices)
+    if args.overfit:
+        val_dataset_view = train_dataset_view
+        val_tokens = list(train_tokens)
+    else:
+        val_indices = deterministic_subset_indices(
+            len(val_dataset), args.val_limit, args.seed + 1
+        )
+        val_tokens = [val_dataset.samples[index] for index in val_indices]
+        val_dataset_view = Subset(val_dataset, val_indices)
+
+    data_generator = torch.Generator().manual_seed(args.seed)
+    write_reproducibility_bundle(
+        experiment_dir, config=cfg, seed=args.seed,
+        train_tokens=train_tokens, val_tokens=val_tokens,
+        command=[sys.executable, *sys.argv],
     )
+    LOGGER.info(
+        "Experiment directory=%s train_samples=%d val_samples=%d seed=%d",
+        experiment_dir, len(train_tokens), len(val_tokens), args.seed,
+    )
+
+    train_loader = DataLoader(
+        train_dataset_view, batch_size=train_cfg["batch_size"],
+        shuffle=not model.use_temporal, num_workers=train_cfg["num_workers"],
+        collate_fn=collate_fn, pin_memory=device.type == "cuda", drop_last=True,
+        generator=data_generator,
+    )
+    if len(train_loader) == 0:
+        raise ValueError(
+            "Training subset is smaller than training.batch_size while drop_last=True. "
+            "Reduce batch_size or increase --train-limit."
+        )
     val_loader = DataLoader(
-        val_dataset, batch_size=train_cfg["batch_size"],
+        val_dataset_view, batch_size=train_cfg["batch_size"],
         shuffle=False, num_workers=train_cfg["num_workers"],
-        collate_fn=collate_fn, pin_memory=True,
+        collate_fn=collate_fn, pin_memory=device.type == "cuda",
     )
 
     # Loss
@@ -316,17 +384,24 @@ def main():
     )
 
     # TensorBoard
-    writer = SummaryWriter("runs/bevocc")
+    writer = SummaryWriter(str(experiment_dir / "tensorboard"))
 
     # Resume
     start_epoch = 0
     best_iou = 0.0
+    global_step = 0
+    resume_validation = None
     if args.resume:
-        ckpt = torch.load(args.resume, map_location=device)
+        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+        if ckpt.get("train_tokens") != train_tokens or ckpt.get("val_tokens") != val_tokens:
+            raise ValueError("Resume checkpoint subset tokens do not match this invocation.")
+        if ckpt.get("config") != cfg:
+            raise ValueError("Resume checkpoint configuration does not match this invocation.")
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         start_epoch = ckpt["epoch"] + 1
         best_iou = ckpt.get("best_iou", 0.0)
+        global_step = ckpt.get("global_step", 0)
         if "scheduler" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler"])
         else:
@@ -335,20 +410,45 @@ def main():
             scaler.load_state_dict(ckpt["scaler"])
         else:
             LOGGER.warning("Resume checkpoint has no AMP scaler state.")
+        if "rng_state" in ckpt:
+            restore_rng_state(ckpt["rng_state"], data_generator)
+        resume_validation = {
+            "checkpoint": str(Path(args.resume).resolve()),
+            "loaded_epoch": int(ckpt["epoch"]),
+            "start_epoch": int(start_epoch),
+            "global_step": int(global_step),
+            "optimizer_state_entries": len(optimizer.state),
+            "scheduler_last_epoch": int(scheduler.last_epoch),
+            "scaler_state": scaler.state_dict(),
+        }
+        (experiment_dir / "resume_validation.json").write_text(
+            json.dumps(resume_validation, indent=2) + "\n", encoding="utf-8"
+        )
         LOGGER.info("Resumed from epoch %d, best IoU %.4f", start_epoch, best_iou)
 
     # Checkpoint dir
     os.makedirs(train_cfg["checkpoint_dir"], exist_ok=True)
+    history_path = experiment_dir / "history.json"
+    if args.resume and history_path.is_file():
+        history = json.loads(history_path.read_text(encoding="utf-8"))
+    else:
+        history = []
 
     # Training loop
     LOGGER.info("Starting training for %d epochs", train_cfg["epochs"])
-    for epoch in range(start_epoch, train_cfg["epochs"]):
+    end_epoch = train_cfg["epochs"]
+    if args.max_run_epochs is not None:
+        if args.max_run_epochs <= 0:
+            raise ValueError("--max-run-epochs must be positive.")
+        end_epoch = min(end_epoch, start_epoch + args.max_run_epochs)
+    for epoch in range(start_epoch, end_epoch):
         t0 = time.time()
 
         # Train
-        train_loss, train_metrics = train_one_epoch(
+        train_loss, train_metrics, global_step = train_one_epoch(
             model, train_loader, criterion, optimizer, scheduler,
-            scaler, device, epoch, train_cfg, model_cfg, writer
+            scaler, device, epoch, train_cfg, model_cfg, writer,
+            global_step=global_step,
         )
 
         # Validate
@@ -357,6 +457,18 @@ def main():
         )
 
         elapsed = time.time() - t0
+        epoch_record = {
+            "epoch": epoch,
+            "global_step": global_step,
+            "elapsed_seconds": elapsed,
+            "train_loss": train_loss,
+            "train_metrics": train_metrics,
+            "val_loss": val_loss,
+            "val_metrics": val_metrics,
+            "learning_rates": [group["lr"] for group in optimizer.param_groups],
+        }
+        history.append(epoch_record)
+        history_path.write_text(json.dumps(history, indent=2) + "\n", encoding="utf-8")
 
         # Log
         LOGGER.info(
@@ -384,7 +496,13 @@ def main():
             "scaler": scaler.state_dict(),
             "config": cfg,
             "best_iou": best_iou,
+            "train_loss": train_loss,
+            "val_loss": val_loss,
             "val_metrics": val_metrics,
+            "global_step": global_step,
+            "rng_state": capture_rng_state(data_generator),
+            "train_tokens": train_tokens,
+            "val_tokens": val_tokens,
         }
 
         if (epoch + 1) % train_cfg["save_every"] == 0:
@@ -394,7 +512,14 @@ def main():
             torch.save(ckpt, os.path.join(train_cfg["checkpoint_dir"], "best.pth"))
             LOGGER.info("New best IoU: %.4f", best_iou)
 
-    LOGGER.info("Training complete. Best validation IoU: %.4f", best_iou)
+    if end_epoch < train_cfg["epochs"]:
+        LOGGER.info(
+            "Invocation stopped after epoch %d by --max-run-epochs; configured training "
+            "continues through epoch %d. Best validation IoU so far: %.4f",
+            end_epoch - 1, train_cfg["epochs"] - 1, best_iou,
+        )
+    else:
+        LOGGER.info("Training complete. Best validation IoU: %.4f", best_iou)
     writer.close()
 
 

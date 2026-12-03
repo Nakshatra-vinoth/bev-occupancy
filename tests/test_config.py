@@ -41,6 +41,12 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "dynamic-object compensation"):
             validate_config(broken)
 
+    def test_batch_norm_policy_must_be_boolean(self):
+        broken = copy.deepcopy(self.config)
+        broken["training"]["freeze_batch_norm"] = "yes"
+        with self.assertRaisesRegex(ConfigError, "freeze_batch_norm"):
+            validate_config(broken)
+
 
 if __name__ == "__main__":
     unittest.main()
