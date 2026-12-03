@@ -56,6 +56,16 @@ def write_reproducibility_bundle(
     project_root = Path(__file__).resolve().parents[1]
     now = datetime.now(timezone.utc).isoformat()
     current_command = command or [sys.executable, *sys.argv]
+    cuda_properties = None
+    if torch.cuda.is_available():
+        properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+        cuda_properties = {
+            "name": properties.name,
+            "total_memory_bytes": properties.total_memory,
+            "compute_capability": [properties.major, properties.minor],
+            "torch_cuda_runtime": torch.version.cuda,
+            "cudnn_version": torch.backends.cudnn.version(),
+        }
     manifest = {
         "created_at_utc": now,
         "command": current_command,
@@ -77,6 +87,7 @@ def write_reproducibility_bundle(
                 torch.cuda.get_device_name(torch.cuda.current_device())
                 if torch.cuda.is_available() else None
             ),
+            "cuda_properties": cuda_properties,
         },
         "dataset": {
             "version": config["data"]["version"],

@@ -25,10 +25,14 @@ config["model"]["backbone_pretrained_sha256"] = (
     "6ed6700e361e3878dc53f285f3df4abf9f39f6da23545cac065b7dc9467a8959"
 )
 config["training"].update(
+    # bevocc_mini.py is a one-epoch smoke configuration. The official Phase 3
+    # mini baseline restores the main configuration's 24-epoch schedule.
+    epochs=24,
     # Batch two avoids the batch-one BatchNorm instability observed by the
     # CPU diagnostic; accumulation gives effective batch four.
     batch_size=2,
     accumulation_steps=2,
+    num_workers=2,
     backbone_lr_multiplier=0.1,
     use_amp=True,
     freeze_batch_norm=False,

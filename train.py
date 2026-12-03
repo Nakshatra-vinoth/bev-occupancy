@@ -52,6 +52,25 @@ def freeze_batch_norm_statistics(module):
         module.eval()
 
 
+def log_cuda_memory(prefix):
+    """Log current and peak CUDA allocator state in MiB."""
+    if not torch.cuda.is_available():
+        return
+    device = torch.cuda.current_device()
+    mib = 1024 ** 2
+    properties = torch.cuda.get_device_properties(device)
+    LOGGER.info(
+        "%s CUDA memory: allocated=%.1f MiB reserved=%.1f MiB "
+        "peak_allocated=%.1f MiB peak_reserved=%.1f MiB total=%.1f MiB",
+        prefix,
+        torch.cuda.memory_allocated(device) / mib,
+        torch.cuda.memory_reserved(device) / mib,
+        torch.cuda.max_memory_allocated(device) / mib,
+        torch.cuda.max_memory_reserved(device) / mib,
+        properties.total_memory / mib,
+    )
+
+
 def build_optimizer(model, cfg):
     """Build optimizer with separate LR for backbone."""
     backbone_params = []
@@ -298,9 +317,24 @@ def main():
     # Device
     device = torch.device(f"cuda:{args.gpu}" if torch.cuda.is_available() else "cpu")
     LOGGER.info("Using device: %s", device)
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+        torch.cuda.reset_peak_memory_stats(device)
+        LOGGER.info(
+            "CUDA device=%s torch_cuda=%s cuDNN=%s",
+            torch.cuda.get_device_name(device), torch.version.cuda,
+            torch.backends.cudnn.version(),
+        )
+        log_cuda_memory("startup")
 
     # Build model
-    model = BEVOcc(cfg).to(device)
+    try:
+        model = BEVOcc(cfg).to(device)
+    except torch.OutOfMemoryError as exc:
+        log_cuda_memory("OOM while constructing model")
+        raise RuntimeError(
+            "CUDA out of memory while constructing the Phase 3 model; do not launch training."
+        ) from exc
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     LOGGER.info("Model parameters: %.1fM", num_params / 1e6)
 
@@ -445,18 +479,37 @@ def main():
         t0 = time.time()
 
         # Train
-        train_loss, train_metrics, global_step = train_one_epoch(
-            model, train_loader, criterion, optimizer, scheduler,
-            scaler, device, epoch, train_cfg, model_cfg, writer,
-            global_step=global_step,
-        )
+        try:
+            train_loss, train_metrics, global_step = train_one_epoch(
+                model, train_loader, criterion, optimizer, scheduler,
+                scaler, device, epoch, train_cfg, model_cfg, writer,
+                global_step=global_step,
+            )
+        except torch.OutOfMemoryError as exc:
+            log_cuda_memory(f"OOM at epoch {epoch}")
+            if device.type == "cuda":
+                LOGGER.error("CUDA allocator summary:\n%s", torch.cuda.memory_summary(device))
+            raise RuntimeError(
+                "CUDA out of memory during Phase 3 training. Do not report this run as "
+                "GPU-compatible. Record the allocator report before considering the "
+                "documented low-memory configuration."
+            ) from exc
 
         # Validate
-        val_loss, val_metrics = validate(
-            model, val_loader, criterion, device, train_cfg, model_cfg
-        )
+        try:
+            val_loss, val_metrics = validate(
+                model, val_loader, criterion, device, train_cfg, model_cfg
+            )
+        except torch.OutOfMemoryError as exc:
+            log_cuda_memory(f"validation OOM at epoch {epoch}")
+            if device.type == "cuda":
+                LOGGER.error("CUDA allocator summary:\n%s", torch.cuda.memory_summary(device))
+            raise RuntimeError(
+                "CUDA out of memory during Phase 3 validation; do not report the run as complete."
+            ) from exc
 
         elapsed = time.time() - t0
+        log_cuda_memory(f"epoch {epoch}")
         epoch_record = {
             "epoch": epoch,
             "global_step": global_step,

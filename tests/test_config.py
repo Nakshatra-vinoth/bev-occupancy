@@ -47,6 +47,16 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "freeze_batch_norm"):
             validate_config(broken)
 
+    def test_phase3_gpu_config_is_full_mini_schedule(self):
+        path = Path(__file__).resolve().parents[1] / "configs" / "bevocc_phase3_mini_gpu.py"
+        config = load_config(path)
+        self.assertEqual(config["data"]["version"], "v1.0-mini")
+        self.assertEqual(config["training"]["epochs"], 24)
+        self.assertEqual(config["training"]["batch_size"], 2)
+        self.assertEqual(config["training"]["accumulation_steps"], 2)
+        self.assertTrue(config["training"]["use_amp"])
+        self.assertFalse(config["model"]["use_temporal"])
+
 
 if __name__ == "__main__":
     unittest.main()

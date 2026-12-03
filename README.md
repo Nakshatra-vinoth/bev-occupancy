@@ -31,6 +31,11 @@ mini-train/mini-val training was not run because the available machine has no
 CUDA device and the measured CPU cost is impractical. See
 [docs/phase3_baseline.md](docs/phase3_baseline.md).
 
+The unexecuted, resumable Google Colab GPU workflow for completing official
+mini-train/mini-val evaluation is documented in
+[docs/phase3_colab_gpu.md](docs/phase3_colab_gpu.md). GPU compatibility remains
+unverified until its real-data CUDA smoke and completion gates pass.
+
 The historical README reported the following nuScenes validation values:
 
 | Model | Occupancy IoU | Distance-weighted error | FPS |
